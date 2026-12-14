@@ -1,0 +1,4 @@
+{
+  "_comment": "Supported dumps, identified by SHA-1 of the whole ROM. Entries are added once a dump has been located, built and tested end to end; see docs/research/mkds.md.",
+  "games": []
+}

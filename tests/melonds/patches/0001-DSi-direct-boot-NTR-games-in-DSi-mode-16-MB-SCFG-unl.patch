@@ -1,0 +1,83 @@
+From 81f487fdc63a82d8bb6ccf697bfa8616e58419d2 Mon Sep 17 00:00:00 2001
+From: gen4-wpa <gen4-wpa@localhost>
+Date: Mon, 14 Dec 2026 15:11:56 +0000
+Subject: [PATCH 1/4] DSi: direct-boot NTR games in DSi mode (16 MB, SCFG
+ unlocked)
+
+Env MELONDS_NTR_DSI_MODE (set by the headless runner's --ntr-dsi) boots an
+NTR cartridge with SCFG left unlocked and 16 MB of linear main RAM, the way
+nds-bootstrap runs DS games in DSi mode. The direct-boot system area written
+while RAM was still mirrored at 4 MB is copied to the top of 16 MB.
+---
+ src/DSi.cpp | 23 ++++++++++++++++++++++-
+ src/DSi.h   |  6 ++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/src/DSi.cpp b/src/DSi.cpp
+index 86dea3af..584f37dc 100644
+--- a/src/DSi.cpp
++++ b/src/DSi.cpp
+@@ -19,6 +19,7 @@
+ #include <stdio.h>
+ #include <assert.h>
+ #include <string.h>
++#include <stdlib.h>
+ #include <inttypes.h>
+ #include "Args.h"
+ #include "NDS.h"
+@@ -206,6 +207,8 @@ void DSi::Reset()
+     GPIO_IEdgeSel = 0;
+     GPIO_IE = 0;
+     GPIO_WiFi = 0;
++    if (const char* e = getenv("MELONDS_NTR_DSI_MODE"))
++        NTRDSiMode = (e[0] == '1');
+ 
+     // LCD init flag
+     GPU.DispStat[0] |= (1<<6);
+@@ -724,7 +727,25 @@ void DSi::SetupDirectBoot()
+ 
+     I2S.WriteSndExCnt(0x8008, 0xFFFF);
+ 
+-    if (dsmode)
++    if (dsmode && NTRDSiMode)
++    {
++        // gen4-wpa: mimic nds-bootstrap DSi mode for NTR games. Like
++        // nds-bootstrap, leave "extended VRAM" (bit 13) off for DS games.
++        u32 ext9 = 0x8307D100, ext7 = 0x93FFFB06;
++        if (const char* e = getenv("MELONDS_NTR_DSI_EXT9")) ext9 = strtoul(e, nullptr, 0);
++        if (const char* e = getenv("MELONDS_NTR_DSI_EXT7")) ext7 = strtoul(e, nullptr, 0);
++        SCFG_EXT[0] = ext9;
++        SCFG_EXT[1] = ext7;
++        ApplyNewRAMSize((ext9 >> 14) & 3);
++        // The DS-mode boot info above was written to 0x027FFxxx while main
++        // RAM was still 4MB-mirrored; with 16MB that address is distinct
++        // memory, so move the system area there (nds-bootstrap writes it
++        // directly at 0x027FFxxx in this mode).
++        if (MainRAMMask == 0xFFFFFF)
++            memcpy(&MainRAM[0x7FF000], &MainRAM[0x3FF000], 0x1000);
++        Log(LogLevel::Info, "NTR game direct-booted in DSi mode (16MB, SCFG unlocked)\n");
++    }
++    else if (dsmode)
+     {
+         SCFG_EXT[0] = 0x02000000;
+         SCFG_EXT[1] = 0x92A00000;
+diff --git a/src/DSi.h b/src/DSi.h
+index 58ff85c5..c49fc6aa 100644
+--- a/src/DSi.h
++++ b/src/DSi.h
+@@ -189,6 +189,12 @@ public:
+     u8 GPIO_IE;
+     u8 GPIO_WiFi;
+ 
++    /// gen4-wpa: when direct-booting a DS (NTR) ROM, leave the console in
++    /// the state nds-bootstrap's "DSi mode" uses for DS games: 16MB main RAM,
++    /// SCFG left unlocked with the DSi peripherals (incl. SDIO wifi) enabled.
++    /// Defaults to the environment variable MELONDS_NTR_DSI_MODE.
++    bool NTRDSiMode = false;
++
+     void SetDSPHLE(bool hle);
+ 
+ private:
+-- 
+2.43.0
+

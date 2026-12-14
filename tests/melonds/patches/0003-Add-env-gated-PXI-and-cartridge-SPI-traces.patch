@@ -1,0 +1,110 @@
+From 87642587ce1910c35cd0e095c9b988c5f03b85b4 Mon Sep 17 00:00:00 2001
+From: gen4-wpa <gen4-wpa@localhost>
+Date: Mon, 14 Dec 2026 15:11:57 +0000
+Subject: [PATCH 3/4] Add env-gated PXI and cartridge SPI traces
+
+MELONDS_TRACE_PXI=<tag> logs IPC FIFO words with that PXI tag;
+MELONDS_TRACE_AUXSPI=1 logs slot ownership switches, ROM commands and
+backup SPI bytes.
+---
+ src/NDS.cpp     |  3 +++
+ src/NDSCart.cpp | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index cd88ec2f..16e67701 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+     Copyright 2016-2026 melonDS team
+ 
+@@ -3513,6 +3514,7 @@ void NDS::ARM9IOWrite32(u32 addr, u32 val)
+             {
+                 bool wasempty = IPCFIFO9.IsEmpty();
+                 IPCFIFO9.Write(val);
++                if (getenv("MELONDS_TRACE_PXI") && (val & 0x1F) == (u32)atoi(getenv("MELONDS_TRACE_PXI"))) Log(LogLevel::Info, "[pxi] ARM9 tag %d data %07X%s\n", val & 0x1F, val >> 6, (val & 0x20) ? " E" : "");
+                 if ((IPCFIFOCnt7 & 0x0400) && wasempty)
+                     SetIRQ(1, IRQ_IPCRecv);
+             }
+@@ -4147,6 +4149,7 @@ void NDS::ARM7IOWrite32(u32 addr, u32 val)
+             {
+                 bool wasempty = IPCFIFO7.IsEmpty();
+                 IPCFIFO7.Write(val);
++                if (getenv("MELONDS_TRACE_PXI") && (val & 0x1F) == (u32)atoi(getenv("MELONDS_TRACE_PXI"))) Log(LogLevel::Info, "[pxi] ARM7 tag %d data %07X%s\n", val & 0x1F, val >> 6, (val & 0x20) ? " E" : "");
+                 if ((IPCFIFOCnt9 & 0x0400) && wasempty)
+                     SetIRQ(0, IRQ_IPCRecv);
+             }
+diff --git a/src/NDSCart.cpp b/src/NDSCart.cpp
+index 35394c90..1d721f06 100644
+--- a/src/NDSCart.cpp
++++ b/src/NDSCart.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include <string.h>
++#include <stdlib.h>
+ #include <inttypes.h>
+ #include <assert.h>
+ #include "NDS.h"
+@@ -592,9 +593,18 @@ std::unique_ptr<CartCommon> NDSCartSlot::EjectCart() noexcept
+     return oldcart;
+ }
+ 
++static bool TraceAuxSPI()
++{
++    static int t = -1;
++    if (t < 0) t = getenv("MELONDS_TRACE_AUXSPI") ? 1 : 0;
++    return t == 1;
++}
++
+ void NDSCartSlot::SetCPUSelect(u32 sel)
+ {
+     // TODO: what happens if this is changed during a transfer?
++    if (TraceAuxSPI() && sel != CPUSelect)
++        Log(LogLevel::Info, "[auxspi] slot select -> ARM%d\n", sel ? 7 : 9);
+     CPUSelect = sel;
+ 
+     if ((Interfaces[0].ROMCnt ^ Interfaces[1].ROMCnt) & (1<<29))
+@@ -794,6 +804,9 @@ void NDSCartSlot::Interface::WriteROMCnt(u32 val, u32 mask)
+            ROMCommand[4], ROMCommand[5], ROMCommand[6], ROMCommand[7],
+            datasize);*/
+ 
++    if (TraceAuxSPI())
++        Log(LogLevel::Info, "[romcmd] if%d sel%d act%d %02X%02X%02X%02X%02X size %X\n", Num, Parent.CPUSelect, Parent.CartActive,
++            ROMCommand[0], ROMCommand[1], ROMCommand[2], ROMCommand[3], ROMCommand[4], datasize);
+     if (Parent.CartActive && Parent.CPUSelect == Num)
+         Parent.Cart->ROMCommandStart(Parent, ROMCommand);
+ 
+@@ -1093,6 +1106,8 @@ u8 NDSCartSlot::Interface::ReadSPIData() const
+ 
+ void NDSCartSlot::Interface::WriteSPIData(u8 val)
+ {
++    if (TraceAuxSPI() && ((SPICnt & 0xA080) != 0xA000))
++        Log(LogLevel::Info, "[auxspi] if%d write %02X ignored, SPICNT=%04X\n", Num, val, SPICnt);
+     if (!(SPICnt & (1<<15))) return;
+     if (!(SPICnt & (1<<13))) return;
+     if (SPICnt & (1<<7)) return;
+@@ -1109,12 +1124,18 @@ void NDSCartSlot::Interface::WriteSPIData(u8 val)
+                 Parent.Cart->SPISelect();
+ 
+             SPIData = Parent.Cart->SPITransmitReceive(val);
++            if (TraceAuxSPI())
++                Log(LogLevel::Info, "[auxspi] if%d %02X->%02X%s\n", Num, val, SPIData, hold ? "" : " |");
+ 
+             if (!hold)
+                 Parent.Cart->SPIRelease();
+         }
+         else
++        {
+             SPIData = 0xFF;
++            if (TraceAuxSPI())
++                Log(LogLevel::Info, "[auxspi] if%d %02X dropped (slot owned by other CPU)\n", Num, val);
++        }
+     }
+     else if (Parent.PowerState == 1)
+         SPIData = 0xFF;
+-- 
+2.43.0
+

@@ -1,0 +1,910 @@
+From 82ca0c8ade10a54872329836fa67feac7f9e020c Mon Sep 17 00:00:00 2001
+From: gen4-wpa <gen4-wpa@localhost>
+Date: Mon, 14 Dec 2026 15:11:57 +0000
+Subject: [PATCH 4/4] NWifi: optional WPA2-PSK access point with handshake
+ checks
+
+With MELONDS_AP_WPA2=<passphrase>, melonAP advertises WPA2-PSK (CCMP) and
+the emulated firmware runs the authenticator side of the 4-way handshake:
+message 2/4 MICs, the message 2 RSN IE and the keys installed through
+WMI_ADD_CIPHER_KEY are all checked, and data is blocked until both keys
+are in place. The connect event now carries real association info.
+
+Also logs which radio (DSi Atheros or NTR) carried the first data frame.
+---
+ src/CMakeLists.txt    |   1 +
+ src/DSi_NWifi.cpp     | 120 ++++++++--
+ src/DSi_NWifi.h       |   5 +
+ src/DSi_NWifi_WPA.cpp | 513 ++++++++++++++++++++++++++++++++++++++++++
+ src/DSi_NWifi_WPA.h   |  90 ++++++++
+ src/WifiAP.cpp        |   3 +
+ 6 files changed, 719 insertions(+), 13 deletions(-)
+ create mode 100644 src/DSi_NWifi_WPA.cpp
+ create mode 100644 src/DSi_NWifi_WPA.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index d322e2b1..e010b07e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -26,6 +26,7 @@ add_library(core STATIC
+     DSi_NAND.cpp
+     DSi_NDMA.cpp
+     DSi_NWifi.cpp
++    DSi_NWifi_WPA.cpp
+     DSi_SD.cpp
+     DSi_SPI_TSC.cpp
+     FATIO.cpp
+diff --git a/src/DSi_NWifi.cpp b/src/DSi_NWifi.cpp
+index 27feac15..2af1749f 100644
+--- a/src/DSi_NWifi.cpp
++++ b/src/DSi_NWifi.cpp
+@@ -976,6 +976,7 @@ void DSi_NWifi::WMI_Command()
+ 
+                 Log(LogLevel::Debug, "WMI: disconnect\n");
+                 ConnectionStatus = 0;
++                WPA.OnDisconnected();
+ 
+                 u8 reply[11];
+                 *(u16*)&reply[0] = 3; // checkme
+@@ -1116,6 +1117,15 @@ void DSi_NWifi::WMI_Command()
+             }
+             break;
+ 
++        case 0x0016: // add cipher key
++            {
++                u8 k[45];
++                for (int i = 0; i < 45; i++) k[i] = Mailbox[0].Read();
++                // idx, crypt, usage, len, rsc[8], key[32], op
++                WPA.OnAddKey(k[0], k[1], k[2], k[3], &k[12]);
++            }
++            break;
++
+         case 0x002E: // extension shit
+             {
+                 u32 extcmd = MB_Read32(0);
+@@ -1231,19 +1241,38 @@ void DSi_NWifi::WMI_ConnectToNetwork()
+ 
+     if ((type != 0x01) ||
+         (auth11 != 0x01) ||
+-        (auth != 0x01) ||
+-        (pCryptoType != 0x01) ||
+-        (gCryptoType != 0x01) ||
++        !WPA.AcceptConnect(auth, pCryptoType, gCryptoType) ||
+         (memcmp(bssid, WifiAP::APMac, 6)))
+     {
+-        Log(LogLevel::Error, "WMI_Connect: bad parameters\n");
++        Log(LogLevel::Error, "WMI_Connect: bad parameters (auth %d, crypto %d/%d)\n",
++            auth, pCryptoType, gCryptoType);
+         // TODO: send disconnect??
+         return;
+     }
+ 
+     Log(LogLevel::Debug, "WMI: connecting to network %s\n", ssid);
+ 
+-    u8 reply[20];
++    // Association info: beacon IEs, association request body (capability,
++    // listen interval, IEs) and association response body.
++    static const u8 rates[] = { 0x01, 0x08, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24 };
++    std::vector<u8> ssidie = { 0x00, (u8)strlen(WifiAP::APName) };
++    ssidie.insert(ssidie.end(), WifiAP::APName, WifiAP::APName + strlen(WifiAP::APName));
++
++    std::vector<u8> bie(ssidie);
++    bie.insert(bie.end(), rates, rates + sizeof(rates));
++    bie.insert(bie.end(), { 0x03, 0x01, 0x06 });
++    std::vector<u8> req = { (u8)(WPA.Enabled() ? 0x31 : 0x21), 0x04, 0x80, 0x00 };
++    req.insert(req.end(), ssidie.begin(), ssidie.end());
++    req.insert(req.end(), rates, rates + sizeof(rates));
++    if (WPA.Enabled())
++    {
++        bie.insert(bie.end(), WPA.BeaconRSNIE().begin(), WPA.BeaconRSNIE().end());
++        req.insert(req.end(), WPA.AssocRSNIE().begin(), WPA.AssocRSNIE().end());
++    }
++    std::vector<u8> resp = { (u8)(WPA.Enabled() ? 0x31 : 0x21), 0x04, 0x00, 0x00, 0x01, 0xC0 };
++    resp.insert(resp.end(), rates, rates + sizeof(rates));
++
++    std::vector<u8> reply(19, 0);
+ 
+     // hope this is right!
+     *(u16*)&reply[0] = 2437; // channel
+@@ -1252,12 +1281,15 @@ void DSi_NWifi::WMI_ConnectToNetwork()
+     *(u16*)&reply[10] = 128; // beacon interval
+     *(u32*)&reply[12] = 0x01; // network type
+ 
+-    reply[16] = 0x16; // beaconIeLen ???
+-    reply[17] = 0x2F; // assocReqLen
+-    reply[18] = 0x16; // assocRespLen
+-    reply[19] = 0; // ?????
++    reply[16] = (u8)bie.size();  // beaconIeLen
++    reply[17] = (u8)req.size();  // assocReqLen
++    reply[18] = (u8)resp.size(); // assocRespLen
++    reply.insert(reply.end(), bie.begin(), bie.end());
++    reply.insert(reply.end(), req.begin(), req.end());
++    reply.insert(reply.end(), resp.begin(), resp.end());
+ 
+-    SendWMIEvent(1, 0x1002, reply, 20);
++    SendWMIEvent(1, 0x1002, reply.data(), (u32)reply.size());
++    WPA.OnAssociated(WifiAP::APMac, &EEPROM[0x00A]);
+ 
+     ConnectionStatus = 1;
+ }
+@@ -1338,6 +1370,23 @@ void DSi_NWifi::WMI_SendPacket(u16 len)
+ 
+     int lan_len = (plen - 8) + 14;
+ 
++    if (ethertype == 0x8E88) // EAPOL (bytes 88 8E)
++    {
++        u8 eapol[512];
++        int elen = lan_len - 14;
++        if (elen > (int)sizeof(eapol)) elen = sizeof(eapol);
++        for (int i = 0; i < elen; i++)
++            eapol[i] = Mailbox[0].Read();
++        WPA.OnEAPOL(eapol, elen);
++        return;
++    }
++
++    if (WPA.Enabled() && !WPA.Authorized())
++    {
++        Log(LogLevel::Warn, "[wpa] dropped data frame (type %04X) before keys were installed\n", ethertype);
++        return;
++    }
++
+     memcpy(&LANBuffer[0], dstmac, 6); // destination MAC
+     memcpy(&LANBuffer[6], srcmac, 6); // source MAC
+     *(u16*)&LANBuffer[12] = ethertype; // type
+@@ -1353,6 +1402,9 @@ void DSi_NWifi::WMI_SendPacket(u16 len)
+     }
+     printf("\n");*/
+ 
++    static int ntx = 0;
++    if (ntx++ == 0)
++        Log(LogLevel::Info, "[path] first data frame sent via DSi Atheros (NWifi)\n");
+     Platform::Net_SendPacket(LANBuffer, lan_len, DSi.UserData);
+ }
+ 
+@@ -1466,6 +1518,9 @@ void DSi_NWifi::CheckRX()
+     if (!Mailbox[8].CanFit(2048))
+         return;
+ 
++    if (WPA.Enabled() && !WPA.Authorized())
++        return;
++
+     int rxlen = Platform::Net_RecvPacket(LANBuffer, DSi.UserData);
+     while (rxlen > 0)
+     {
+@@ -1536,6 +1591,39 @@ void DSi_NWifi::CheckRX()
+ }
+ 
+ 
++void DSi_NWifi::InjectRX(const u8* dst, const u8* src, u8 et0, u8 et1, const u8* body, u32 len)
++{
++    if (!Mailbox[8].CanFit(6 + 16 + 8 + len + 16))
++    {
++        Log(LogLevel::Error, "NWifi: !! not enough space in RX buffer for injected frame\n");
++        return;
++    }
++
++    Mailbox[8].Write(2); // data endpoint
++    Mailbox[8].Write(0x00);
++    MB_Write16(8, 16 + 8 + len);
++    Mailbox[8].Write(0);
++    Mailbox[8].Write(0);
++
++    MB_Write16(8, 0x80);
++    for (int i = 0; i < 6; i++) Mailbox[8].Write(dst[i]);
++    for (int i = 0; i < 6; i++) Mailbox[8].Write(src[i]);
++    u16 plen = len + 8;
++    Mailbox[8].Write(plen >> 8);
++    Mailbox[8].Write(plen & 0xFF);
++
++    MB_Write16(8, 0xAAAA);
++    MB_Write16(8, 0x0003);
++    MB_Write16(8, 0x0000);
++    Mailbox[8].Write(et0);
++    Mailbox[8].Write(et1);
++
++    for (u32 i = 0; i < len; i++)
++        Mailbox[8].Write(body[i]);
++
++    DrainRXBuffer();
++}
++
+ u32 DSi_NWifi::WindowRead(u32 addr)
+ {
+     Log(LogLevel::Debug, "NWifi: window read %08X\n", addr);
+@@ -1611,18 +1699,20 @@ void DSi_NWifi::MSTimer(u32 param)
+         // send a beacon
+         if (!(BeaconTimer & 0x7F))
+         {
+-            u8 beacon[] =
++            std::vector<u8> beacon =
+             {
+                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,             // timestamp
+                 0x80, 0x00,                                                 // beacon interval
+-                0x21, 0x00,                                                 // capability,
++                (u8)(WPA.Enabled() ? 0x31 : 0x21), 0x00,                    // capability (+privacy)
+                 0x01, 0x08, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24, // rates
+                 0x03, 0x01, 0x06,                                           // channel
+                 0x05, 0x04, 0x00, 0x00, 0x00, 0x00,                         // TIM
+                 0x00, 0x07, 'm', 'e', 'l', 'o', 'n', 'A', 'P',              // SSID
+             };
++            if (WPA.Enabled())
++                beacon.insert(beacon.end(), WPA.BeaconRSNIE().begin(), WPA.BeaconRSNIE().end());
+ 
+-            SendWMIBSSInfo(0x01, beacon, sizeof(beacon));
++            SendWMIBSSInfo(0x01, beacon.data(), (u32)beacon.size());
+             Log(LogLevel::Debug, "send beacon\n");
+         }
+ 
+@@ -1635,6 +1725,10 @@ void DSi_NWifi::MSTimer(u32 param)
+ 
+     if (ConnectionStatus == 1)
+     {
++        std::vector<u8> eapol;
++        if (WPA.Tick(eapol))
++            InjectRX(&EEPROM[0x00A], WifiAP::APMac, 0x88, 0x8E, eapol.data(), (u32)eapol.size());
++
+         //if (Mailbox[4].IsEmpty())
+             CheckRX();
+     }
+diff --git a/src/DSi_NWifi.h b/src/DSi_NWifi.h
+index 3c15b13d..6e9a969b 100644
+--- a/src/DSi_NWifi.h
++++ b/src/DSi_NWifi.h
+@@ -22,6 +22,8 @@
+ #include "DSi_SD.h"
+ #include "FIFO.h"
+ #include "Savestate.h"
++#include "DSi_NWifi_WPA.h"
++#include <vector>
+ 
+ namespace melonDS
+ {
+@@ -81,6 +83,7 @@ private:
+     void SendWMIBSSInfo(u8 type, u8* data, u32 len);
+ 
+     void CheckRX();
++    void InjectRX(const u8* dst, const u8* src, u8 et0, u8 et1, const u8* body, u32 len);
+     void DrainRXBuffer();
+ 
+     u32 WindowRead(u32 addr);
+@@ -149,6 +152,8 @@ private:
+     u8 LANBuffer[2048];
+ 
+     bool SendBSSInfo;
++
++    NWifiAuthenticator WPA;
+ };
+ 
+ }
+diff --git a/src/DSi_NWifi_WPA.cpp b/src/DSi_NWifi_WPA.cpp
+new file mode 100644
+index 00000000..db350a30
+--- /dev/null
++++ b/src/DSi_NWifi_WPA.cpp
+@@ -0,0 +1,513 @@
++/*
++    Test-only WPA2-PSK authenticator for the emulated DSi Wi-Fi access point.
++
++    This file is part of a locally modified copy of melonDS, distributed under
++    the GNU General Public License version 3 or later (see COPYING).
++    See DSi_NWifi_WPA.h for what it checks.
++*/
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <string>
++#include "DSi_NWifi_WPA.h"
++#include "Platform.h"
++#include "WifiAP.h"
++#include "sha1/sha1.hpp"
++#include "tiny-AES-c/aes.hpp"
++
++namespace melonDS
++{
++
++using Platform::Log;
++using Platform::LogLevel;
++
++namespace
++{
++
++// --- crypto, written independently of the guest-side implementation ------
++
++void HMAC_SHA1(const u8* key, size_t keylen, const u8* const* parts,
++               const size_t* lens, int n, u8 out[20])
++{
++    u8 k[64] = {0};
++    if (keylen > 64)
++    {
++        SHA1_CTX c;
++        SHA1Init(&c);
++        SHA1Update(&c, key, (u32)keylen);
++        SHA1Final(k, &c);
++    }
++    else
++        memcpy(k, key, keylen);
++
++    u8 pad[64];
++    SHA1_CTX c;
++    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
++    SHA1Init(&c);
++    SHA1Update(&c, pad, 64);
++    for (int i = 0; i < n; i++)
++        SHA1Update(&c, parts[i], (u32)lens[i]);
++    u8 inner[20];
++    SHA1Final(inner, &c);
++
++    for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5C;
++    SHA1Init(&c);
++    SHA1Update(&c, pad, 64);
++    SHA1Update(&c, inner, 20);
++    SHA1Final(out, &c);
++}
++
++void HMAC_SHA1(const u8* key, size_t keylen, const u8* data, size_t len, u8 out[20])
++{
++    const u8* p[1] = { data };
++    size_t l[1] = { len };
++    HMAC_SHA1(key, keylen, p, l, 1, out);
++}
++
++void PBKDF2_SHA1(const char* pass, const u8* salt, size_t saltlen, u8 out[32])
++{
++    size_t plen = strlen(pass);
++    for (u32 block = 1; block <= 2; block++)
++    {
++        u8 be[4] = { (u8)(block >> 24), (u8)(block >> 16), (u8)(block >> 8), (u8)block };
++        const u8* p[2] = { salt, be };
++        size_t l[2] = { saltlen, 4 };
++        u8 u[20], t[20];
++        HMAC_SHA1((const u8*)pass, plen, p, l, 2, u);
++        memcpy(t, u, 20);
++        for (int i = 1; i < 4096; i++)
++        {
++            HMAC_SHA1((const u8*)pass, plen, u, 20, u);
++            for (int j = 0; j < 20; j++) t[j] ^= u[j];
++        }
++        memcpy(out + (block - 1) * 20, t, block == 1 ? 20 : 12);
++    }
++}
++
++// IEEE 802.11 PRF: HMAC-SHA1(K, A || 0 || B || i), i = 0, 1, ...
++void PRF_SHA1(const u8* key, size_t keylen, const char* label,
++              const u8* data, size_t datalen, u8* out, size_t outlen)
++{
++    u8 zero = 0;
++    for (u8 i = 0; outlen > 0; i++)
++    {
++        const u8* p[4] = { (const u8*)label, &zero, data, &i };
++        size_t l[4] = { strlen(label), 1, datalen, 1 };
++        u8 h[20];
++        HMAC_SHA1(key, keylen, p, l, 4, h);
++        size_t n = outlen < 20 ? outlen : 20;
++        memcpy(out, h, n);
++        out += n;
++        outlen -= n;
++    }
++}
++
++// RFC 3394 AES key wrap.
++std::vector<u8> AESWrap(const u8 kek[16], const std::vector<u8>& plain)
++{
++    size_t n = plain.size() / 8;
++    std::vector<u8> r(plain);
++    u8 a[8];
++    memset(a, 0xA6, 8);
++    AES_ctx ctx;
++    AES_init_ctx(&ctx, kek);
++    for (int j = 0; j <= 5; j++)
++    {
++        for (size_t i = 1; i <= n; i++)
++        {
++            u8 b[16];
++            memcpy(b, a, 8);
++            memcpy(b + 8, &r[(i - 1) * 8], 8);
++            AES_ECB_encrypt(&ctx, b);
++            u64 t = n * j + i;
++            memcpy(a, b, 8);
++            for (int k = 0; k < 8; k++)
++                a[7 - k] ^= (u8)(t >> (8 * k));
++            memcpy(&r[(i - 1) * 8], b + 8, 8);
++        }
++    }
++    std::vector<u8> out(a, a + 8);
++    out.insert(out.end(), r.begin(), r.end());
++    return out;
++}
++
++void FillRandom(u8* out, size_t len, const char* tag, u32 seq)
++{
++    // Deterministic, so emulator runs are reproducible.
++    for (u32 blk = 0; len > 0; blk++)
++    {
++        SHA1_CTX c;
++        SHA1Init(&c);
++        SHA1Update(&c, (const u8*)tag, (u32)strlen(tag));
++        SHA1Update(&c, (const u8*)&seq, 4);
++        SHA1Update(&c, (const u8*)&blk, 4);
++        u8 h[20];
++        SHA1Final(h, &c);
++        size_t n = len < 20 ? len : 20;
++        memcpy(out, h, n);
++        out += n;
++        len -= n;
++    }
++}
++
++void PutBE16(u8* p, u16 v) { p[0] = v >> 8; p[1] = (u8)v; }
++u16 GetBE16(const u8* p) { return (u16)((p[0] << 8) | p[1]); }
++
++std::string Hex(const u8* p, size_t n)
++{
++    std::string s;
++    char b[3];
++    for (size_t i = 0; i < n; i++) { snprintf(b, sizeof(b), "%02X", p[i]); s += b; }
++    return s;
++}
++
++// EAPOL-Key frame offsets (from the 802.1X version byte).
++enum
++{
++    K_DESC = 4, K_INFO = 5, K_KEYLEN = 7, K_REPLAY = 9, K_NONCE = 17,
++    K_IV = 49, K_RSC = 65, K_ID = 73, K_MIC = 81, K_DATALEN = 97, K_DATA = 99
++};
++
++// Key information bits.
++enum
++{
++    KI_VER_AES = 2, KI_PAIRWISE = 1 << 3, KI_INSTALL = 1 << 6, KI_ACK = 1 << 7,
++    KI_MIC = 1 << 8, KI_SECURE = 1 << 9, KI_ENCDATA = 1 << 12
++};
++
++bool SelfTest()
++{
++    // IEEE 802.11i-2004 H.4.1: passphrase "password", SSID "IEEE".
++    static const u8 pmk_ref[32] = {
++        0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef, 0x9e, 0xbb, 0x4b, 0x90,
++        0xb3, 0x8a, 0x5f, 0x90, 0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2,
++        0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e };
++    u8 pmk[32];
++    PBKDF2_SHA1("password", (const u8*)"IEEE", 4, pmk);
++    if (memcmp(pmk, pmk_ref, 32))
++        return false;
++
++    // RFC 3394 4.1: 128-bit KEK, 128-bit key data.
++    u8 kek[16];
++    std::vector<u8> data(16);
++    for (int i = 0; i < 16; i++) { kek[i] = (u8)i; data[i] = (u8)(i * 0x11); }
++    static const u8 wrap_ref[24] = {
++        0x1F, 0xA6, 0x8B, 0x0A, 0x81, 0x12, 0xB4, 0x47, 0xAE, 0xF3, 0x4B, 0xD8,
++        0xFB, 0x5A, 0x7B, 0x82, 0x9D, 0x3E, 0x86, 0x23, 0x71, 0xD2, 0xCF, 0xE5 };
++    std::vector<u8> w = AESWrap(kek, data);
++    if (w.size() != 24 || memcmp(w.data(), wrap_ref, 24))
++        return false;
++
++    // RFC 2202 test case 2 for HMAC-SHA1.
++    static const u8 hmac_ref[20] = {
++        0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74,
++        0x16, 0xd5, 0xf1, 0x84, 0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79 };
++    u8 h[20];
++    HMAC_SHA1((const u8*)"Jefe", 4, (const u8*)"what do ya want for nothing?", 28, h);
++    return memcmp(h, hmac_ref, 20) == 0;
++}
++
++const int kRetryMs = 1000;
++const int kMaxTries = 4;
++
++}
++
++NWifiAuthenticator::NWifiAuthenticator()
++{
++    const char* pass = getenv("MELONDS_AP_WPA2");
++    if (!pass || !*pass)
++        return;
++    size_t plen = strlen(pass);
++    if (plen < 8 || plen > 63)
++    {
++        Log(LogLevel::Error, "[wpa] MELONDS_AP_WPA2 must be 8-63 characters\n");
++        return;
++    }
++    if (!SelfTest())
++    {
++        Log(LogLevel::Error, "[wpa] FAIL: authenticator crypto self-test\n");
++        return;
++    }
++    enabled = true;
++    PBKDF2_SHA1(pass, (const u8*)WifiAP::APName, strlen(WifiAP::APName), pmk);
++
++    // RSN: version 1, group CCMP, pairwise CCMP, AKM PSK, capabilities.
++    static const u8 rsn[] = {
++        0x30, 0x14, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00,
++        0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, 0x00, 0x00
++    };
++    apIE.assign(rsn, rsn + sizeof(rsn));
++    staIE = apIE;
++    // The station's IE differs from the AP's in its capability field, so a
++    // guest that echoes the beacon IE instead of its own is caught.
++    const char* cap = getenv("MELONDS_AP_STA_RSNCAP");
++    u16 c = cap ? (u16)strtoul(cap, nullptr, 0) : 0x000C;
++    staIE[20] = (u8)c;
++    staIE[21] = (u8)(c >> 8);
++
++    Log(LogLevel::Info, "[wpa] WPA2-PSK enabled for %s\n", WifiAP::APName);
++}
++
++bool NWifiAuthenticator::AcceptConnect(u8 auth, u8 pcrypto, u8 gcrypto) const
++{
++    if (!enabled)
++        return auth == 0x01 && pcrypto == 0x01 && gcrypto == 0x01;
++    // WMI: WPA2_PSK_AUTH = 5, AES_CRYPT = 4.
++    return auth == 0x05 && pcrypto == 0x04 && gcrypto == 0x04;
++}
++
++void NWifiAuthenticator::OnAssociated(const u8* apMac, const u8* staMac)
++{
++    if (!enabled)
++        return;
++    memcpy(aa, apMac, 6);
++    memcpy(spa, staMac, 6);
++    static u32 seq = 0;
++    seq++;
++    FillRandom(anonce, 32, "anonce", seq);
++    FillRandom(gtk, 16, "gtk", seq);
++    memset(snonce, 0, sizeof(snonce));
++    memset(ptk, 0, sizeof(ptk));
++    ptkInstalled = gtkInstalled = false;
++    state = State::SentMsg1;
++    tries = 0;
++    timer = 30; // let the guest process the connect event first
++    sendNow = false;
++    Log(LogLevel::Info, "[wpa] associated %s, starting 4-way handshake\n", Hex(staMac, 6).c_str());
++}
++
++void NWifiAuthenticator::OnDisconnected()
++{
++    state = State::Idle;
++    ptkInstalled = gtkInstalled = false;
++}
++
++void NWifiAuthenticator::DerivePTK()
++{
++    u8 data[76];
++    bool aFirst = memcmp(aa, spa, 6) < 0;
++    memcpy(data, aFirst ? aa : spa, 6);
++    memcpy(data + 6, aFirst ? spa : aa, 6);
++    bool nFirst = memcmp(anonce, snonce, 32) < 0;
++    memcpy(data + 12, nFirst ? anonce : snonce, 32);
++    memcpy(data + 44, nFirst ? snonce : anonce, 32);
++    PRF_SHA1(pmk, 32, "Pairwise key expansion", data, sizeof(data), ptk, sizeof(ptk));
++}
++
++bool NWifiAuthenticator::CheckMIC(const u8* frame, int len) const
++{
++    std::vector<u8> f(frame, frame + len);
++    memset(&f[K_MIC], 0, 16);
++    u8 mic[20];
++    HMAC_SHA1(ptk, 16, f.data(), f.size(), mic);
++    return memcmp(mic, frame + K_MIC, 16) == 0;
++}
++
++void NWifiAuthenticator::SetMIC(std::vector<u8>& f) const
++{
++    memset(&f[K_MIC], 0, 16);
++    u8 mic[20];
++    HMAC_SHA1(ptk, 16, f.data(), f.size(), mic);
++    memcpy(&f[K_MIC], mic, 16);
++}
++
++static std::vector<u8> KeyFrame(u16 info, u64 replay, const u8* nonce,
++                                const std::vector<u8>& keydata)
++{
++    std::vector<u8> f(K_DATA + keydata.size(), 0);
++    f[0] = 2;    // 802.1X-2004
++    f[1] = 3;    // EAPOL-Key
++    PutBE16(&f[2], (u16)(f.size() - 4));
++    f[K_DESC] = 2; // RSN key descriptor
++    PutBE16(&f[K_INFO], info);
++    PutBE16(&f[K_KEYLEN], 16);
++    for (int i = 0; i < 8; i++)
++        f[K_REPLAY + i] = (u8)(replay >> (56 - 8 * i));
++    if (nonce)
++        memcpy(&f[K_NONCE], nonce, 32);
++    PutBE16(&f[K_DATALEN], (u16)keydata.size());
++    if (!keydata.empty())
++        memcpy(&f[K_DATA], keydata.data(), keydata.size());
++    return f;
++}
++
++void NWifiAuthenticator::BuildMsg1(std::vector<u8>& out)
++{
++    replay++;
++    out = KeyFrame(KI_VER_AES | KI_PAIRWISE | KI_ACK, replay, anonce, {});
++}
++
++void NWifiAuthenticator::BuildMsg3(std::vector<u8>& out)
++{
++    replay++;
++    std::vector<u8> kd(apIE);
++    // GTK KDE: key ID 1, not used for transmission.
++    static const u8 kde[] = { 0xDD, 0x16, 0x00, 0x0F, 0xAC, 0x01, 0x01, 0x00 };
++    kd.insert(kd.end(), kde, kde + sizeof(kde));
++    kd.insert(kd.end(), gtk, gtk + 16);
++    if (kd.size() % 8 || kd.size() < 16)
++    {
++        kd.push_back(0xDD);
++        while (kd.size() % 8 || kd.size() < 16)
++            kd.push_back(0x00);
++    }
++    std::vector<u8> wrapped = AESWrap(ptk + 16, kd);
++    out = KeyFrame(KI_VER_AES | KI_PAIRWISE | KI_INSTALL | KI_ACK | KI_MIC |
++                   KI_SECURE | KI_ENCDATA, replay, anonce, wrapped);
++    SetMIC(out);
++}
++
++bool NWifiAuthenticator::Tick(std::vector<u8>& out)
++{
++    if (!enabled || state == State::Idle || state == State::Done)
++        return false;
++
++    if (!sendNow)
++    {
++        if (--timer > 0)
++            return false;
++        if (tries >= kMaxTries)
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: no reply after %d tries (state %d)\n",
++                tries, (int)state);
++            state = State::Idle;
++            return false;
++        }
++    }
++    sendNow = false;
++    tries++;
++    timer = kRetryMs;
++
++    if (state == State::SentMsg1)
++    {
++        BuildMsg1(out);
++        Log(LogLevel::Info, "[wpa] -> msg1 (try %d)\n", tries);
++    }
++    else
++    {
++        BuildMsg3(out);
++        Log(LogLevel::Info, "[wpa] -> msg3 (try %d)\n", tries);
++    }
++    return true;
++}
++
++void NWifiAuthenticator::OnEAPOL(const u8* d, int len)
++{
++    if (!enabled)
++        return;
++    if (len < K_DATA || d[1] != 3 || d[K_DESC] != 2)
++    {
++        Log(LogLevel::Error, "[wpa] FAIL: malformed EAPOL frame (len %d)\n", len);
++        return;
++    }
++    int bodylen = GetBE16(&d[2]);
++    if (bodylen + 4 > len)
++    {
++        Log(LogLevel::Error, "[wpa] FAIL: EAPOL length %d > frame %d\n", bodylen + 4, len);
++        return;
++    }
++    len = bodylen + 4;
++    u16 info = GetBE16(&d[K_INFO]);
++    u64 rc = 0;
++    for (int i = 0; i < 8; i++)
++        rc = (rc << 8) | d[K_REPLAY + i];
++    int kdlen = GetBE16(&d[K_DATALEN]);
++
++    if (state == State::SentMsg1 && !(info & KI_SECURE))
++    {
++        if ((info & 0x1FCF) != (KI_VER_AES | KI_PAIRWISE | KI_MIC))
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg2 key info %04X\n", info);
++            return;
++        }
++        if (rc != replay)
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg2 replay counter %llu, expected %llu\n",
++                (unsigned long long)rc, (unsigned long long)replay);
++            return;
++        }
++        memcpy(snonce, &d[K_NONCE], 32);
++        DerivePTK();
++        if (!CheckMIC(d, len))
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg2 MIC mismatch (wrong PSK?)\n");
++            return;
++        }
++        if (kdlen + K_DATA > len || (size_t)kdlen < staIE.size() ||
++            memcmp(&d[K_DATA], staIE.data(), staIE.size()))
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg2 RSN IE %s != association IE %s\n",
++                Hex(&d[K_DATA], kdlen).c_str(), Hex(staIE.data(), staIE.size()).c_str());
++            return;
++        }
++        Log(LogLevel::Info, "[wpa] <- msg2 OK (MIC and RSN IE verified)\n");
++        state = State::SentMsg3;
++        tries = 0;
++        sendNow = true;
++        return;
++    }
++
++    if (state == State::SentMsg3)
++    {
++        if ((info & KI_SECURE) == 0 && (info & KI_MIC))
++        {
++            // A retransmitted msg2 (our msg3 may have crossed it).
++            Log(LogLevel::Info, "[wpa] <- msg2 again, ignored\n");
++            return;
++        }
++        if ((info & 0x1FCF) != (KI_VER_AES | KI_PAIRWISE | KI_MIC | KI_SECURE))
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg4 key info %04X\n", info);
++            return;
++        }
++        if (rc != replay)
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg4 replay counter %llu, expected %llu\n",
++                (unsigned long long)rc, (unsigned long long)replay);
++            return;
++        }
++        if (!CheckMIC(d, len))
++        {
++            Log(LogLevel::Error, "[wpa] FAIL: msg4 MIC mismatch\n");
++            return;
++        }
++        Log(LogLevel::Info, "[wpa] <- msg4 OK, handshake complete\n");
++        state = State::Done;
++        return;
++    }
++
++    Log(LogLevel::Warn, "[wpa] unexpected EAPOL frame in state %d (info %04X)\n",
++        (int)state, info);
++}
++
++void NWifiAuthenticator::OnAddKey(u8 idx, u8 crypt, u8 usage, u8 len, const u8* key)
++{
++    if (!enabled)
++        return;
++    if (state != State::Done)
++        Log(LogLevel::Warn, "[wpa] key installed before the handshake completed\n");
++
++    if (usage == 0)
++    {
++        bool ok = crypt == 4 && len == 16 && !memcmp(key, ptk + 32, 16);
++        Log(ok ? LogLevel::Info : LogLevel::Error, "[wpa] %s: pairwise key (idx %d crypt %d len %d)\n",
++            ok ? "pairwise key OK" : "FAIL", idx, crypt, len);
++        ptkInstalled = ok;
++    }
++    else if (usage == 1)
++    {
++        bool ok = crypt == 4 && len == 16 && idx == 1 && !memcmp(key, gtk, 16);
++        Log(ok ? LogLevel::Info : LogLevel::Error, "[wpa] %s: group key (idx %d crypt %d len %d)\n",
++            ok ? "group key OK" : "FAIL", idx, crypt, len);
++        gtkInstalled = ok;
++    }
++    else
++    {
++        Log(LogLevel::Error, "[wpa] FAIL: unexpected key usage %d\n", usage);
++    }
++    if (Authorized())
++        Log(LogLevel::Info, "[wpa] port authorized, data path open\n");
++}
++
++}
+diff --git a/src/DSi_NWifi_WPA.h b/src/DSi_NWifi_WPA.h
+new file mode 100644
+index 00000000..4faa4a9b
+--- /dev/null
++++ b/src/DSi_NWifi_WPA.h
+@@ -0,0 +1,90 @@
++/*
++    Test-only WPA2-PSK authenticator for the emulated DSi Wi-Fi access point.
++
++    This file is part of a locally modified copy of melonDS, distributed under
++    the GNU General Public License version 3 or later (see COPYING).
++
++    The emulated AP ("melonAP") is open by default. With MELONDS_AP_WPA2 set
++    to a passphrase it advertises WPA2-PSK (CCMP) and runs the authenticator
++    side of the IEEE 802.11i 4-way handshake against the guest's driver:
++
++      - message 2 and 4 MICs are verified with the PTK derived from the PSK;
++      - the RSN IE in message 2 must equal the one in the association request;
++      - the keys the guest installs with WMI_ADD_CIPHER_KEY must equal the
++        derived TK and the GTK sent in message 3;
++      - non-EAPOL data is dropped until both keys are installed.
++
++    Frames are not encrypted on the emulated air (the real firmware would do
++    that), so this checks the guest's key management, not CCMP itself.
++*/
++
++#ifndef DSI_NWIFI_WPA_H
++#define DSI_NWIFI_WPA_H
++
++#include <vector>
++#include "types.h"
++
++namespace melonDS
++{
++
++class NWifiAuthenticator
++{
++public:
++    NWifiAuthenticator();
++
++    // True when MELONDS_AP_WPA2 is set.
++    bool Enabled() const { return enabled; }
++
++    // RSN IE advertised in beacons and in message 3.
++    const std::vector<u8>& BeaconRSNIE() const { return apIE; }
++    // RSN IE the emulated firmware puts in its association request.
++    const std::vector<u8>& AssocRSNIE() const { return staIE; }
++
++    // Checks WMI connect parameters (auth mode, ciphers).
++    bool AcceptConnect(u8 auth, u8 pcrypto, u8 gcrypto) const;
++
++    // Starts a handshake after association.
++    void OnAssociated(const u8* apMac, const u8* staMac);
++    void OnDisconnected();
++
++    // Called every millisecond; returns true and fills out with an EAPOL frame
++    // body (starting at the 802.1X version byte) when one is due.
++    bool Tick(std::vector<u8>& out);
++
++    // Handles an EAPOL frame from the station; may queue a reply for Tick.
++    void OnEAPOL(const u8* data, int len);
++
++    // WMI_ADD_CIPHER_KEY from the guest.
++    void OnAddKey(u8 idx, u8 crypt, u8 usage, u8 len, const u8* key);
++
++    bool Authorized() const { return ptkInstalled && gtkInstalled; }
++    bool HandshakeDone() const { return state == State::Done; }
++
++private:
++    enum class State { Idle, SentMsg1, SentMsg3, Done };
++
++    bool enabled = false;
++    u8 pmk[32];
++    std::vector<u8> apIE, staIE;
++
++    State state = State::Idle;
++    u8 aa[6], spa[6];
++    u8 anonce[32], snonce[32];
++    u8 ptk[48]; // KCK | KEK | TK
++    u8 gtk[16];
++    u64 replay = 0;
++    int timer = 0;
++    int tries = 0;
++    bool sendNow = false;
++    bool ptkInstalled = false, gtkInstalled = false;
++
++    void BuildMsg1(std::vector<u8>& out);
++    void BuildMsg3(std::vector<u8>& out);
++    void DerivePTK();
++    bool CheckMIC(const u8* frame, int len) const;
++    void SetMIC(std::vector<u8>& frame) const;
++};
++
++}
++
++#endif
+diff --git a/src/WifiAP.cpp b/src/WifiAP.cpp
+index ccb50e4a..397e2794 100644
+--- a/src/WifiAP.cpp
++++ b/src/WifiAP.cpp
+@@ -301,6 +301,9 @@ int WifiAP::SendPacket(const u8* data, int len)
+                 *(u16*)&LANBuffer[12] = *(u16*)&data[30]; // type
+                 memcpy(&LANBuffer[14], &data[32], lan_len - 14);
+ 
++                static int ntx = 0;
++                if (ntx++ == 0)
++                    Log(LogLevel::Info, "[path] first data frame sent via NTR wifi (WifiAP)\n");
+                 Platform::Net_SendPacket(LANBuffer, lan_len, UserData);
+             }
+         }
+-- 
+2.43.0
+
