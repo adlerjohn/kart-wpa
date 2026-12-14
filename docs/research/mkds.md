@@ -118,12 +118,26 @@ hooking `StartScanEx` still separates Nintendo WFC from local wireless.
 
 ### 5. PBKDF2 was slow
 
-Deriving the PMK from the passphrase (when System Settings saved no PMK) took
-about 57 s of emulated time with gen4-wpa's HMAC-SHA1. With the HMAC pad
-states computed once (two SHA-1 compressions per iteration instead of four),
-a straighter SHA-1 round loop and `-O2` for the hash code, the whole
-"Test Connection" with derivation now takes about 16 s, and the derived PMK
-is kept for the session so WCM's retries do not pay again.
+When System Settings saved only the passphrase, the payload derives the PMK
+(PBKDF2-HMAC-SHA1, 4096 iterations). With gen4-wpa's HMAC-SHA1, Test
+Connection associated 57-62 s after the tap (measured at 300-frame
+resolution). The port computes the HMAC pad states once (two SHA-1
+compressions per iteration instead of four), uses a straighter SHA-1 round
+loop and builds the hash code with `-O2`, and keeps the derived PMK for the
+session so WCM's retries do not pay again.
+
+Measured in melonDS (Test Connection, WPA2-PSK, 10-frame resolution, a
+repeat run identical to the frame):
+
+| Saved in System Settings | Associated | Connection test request |
+| --- | --- | --- |
+| Passphrase and PMK | 210 frames, 3.5 s | 310 frames, 5.2 s |
+| Passphrase only | 960 frames, 16.0 s | 1060 frames, 17.7 s |
+
+So the derivation costs about 12.5 s (750 frames), once per session.
+gen4-wpa measured 12.7 s for the same code in Pokémon Platinum. Real
+hardware may differ somewhat: the emulator approximates the ARM7's
+main-RAM wait states.
 
 ## Located symbols (USA)
 
