@@ -825,7 +825,7 @@ int wifi_connect(const wifi_bss *bss, const apcfg_entry *cfg, bool wep_shared)
         if (!have_pmk)
         {
             // Not stored by System Settings: derive it (PBKDF2, 4096
-            // iterations: several seconds on the ARM7) once per session.
+            // iterations: about 12.5 s on the ARM7) once per session.
             // WCM retries a failed connection, which must not pay again.
             static struct
             {

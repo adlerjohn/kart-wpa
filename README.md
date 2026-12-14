@@ -118,8 +118,8 @@ From the end-to-end tests in melonDS (emulated WPA2-PSK access point named
 - WPA/WPA2 **Personal** (PSK) only, as on the DSi itself. WPA2-AES is tested
   end to end in the emulator; WPA/TKIP is covered by host tests only.
 - If System Settings stored the passphrase without the precomputed key, the
-  first connection takes about 10 extra seconds while the game derives it
-  (once per session).
+  first connection takes about 12.5 extra seconds while the game derives it
+  (once per session; measured in melonDS).
 - USA release only so far.
 - TWiLight Menu++ can use Mario Kart DS as a "donor" ROM for other games on
   DS/DS Lite flashcarts. Use a clean dump for that, not the patched one.
