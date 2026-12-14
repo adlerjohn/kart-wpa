@@ -1,0 +1,1076 @@
+From 0b934e4fd5db45641d9b56ed5575352f0e1278d0 Mon Sep 17 00:00:00 2001
+From: gen4-wpa <gen4-wpa@localhost>
+Date: Mon, 14 Dec 2026 15:11:56 +0000
+Subject: [PATCH 2/4] Add a headless scripted test runner
+
+BUILD_HEADLESS builds melonds-headless: boots a ROM, runs a frame-stamped
+script of inputs, conditional pixel checks, screenshots, savestates and
+memory peeks/pokes, and serves a fake network (ARP, DHCP, DNS, ICMP, HTTP)
+so the Nintendo WFC connection test can complete offline.
+---
+ CMakeLists.txt                       |   4 +
+ src/frontend/headless/CMakeLists.txt |   3 +
+ src/frontend/headless/Platform.cpp   | 215 ++++++++++++++
+ src/frontend/headless/fakenet.cpp    | 332 +++++++++++++++++++++
+ src/frontend/headless/fakenet.h      |  28 ++
+ src/frontend/headless/main.cpp       | 427 +++++++++++++++++++++++++++
+ 6 files changed, 1009 insertions(+)
+ create mode 100644 src/frontend/headless/CMakeLists.txt
+ create mode 100644 src/frontend/headless/Platform.cpp
+ create mode 100644 src/frontend/headless/fakenet.cpp
+ create mode 100644 src/frontend/headless/fakenet.h
+ create mode 100644 src/frontend/headless/main.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d193d1e4..15bbea25 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -104,6 +104,10 @@ if (ENABLE_GDBSTUB)
+ endif()
+ 
+ option(BUILD_QT_SDL "Build Qt/SDL frontend" ON)
++option(BUILD_HEADLESS "Build headless scripted test frontend (gen4-wpa)" OFF)
++if (BUILD_HEADLESS)
++    add_subdirectory(src/frontend/headless)
++endif()
+ 
+ add_subdirectory(src)
+ 
+diff --git a/src/frontend/headless/CMakeLists.txt b/src/frontend/headless/CMakeLists.txt
+new file mode 100644
+index 00000000..30d8ee89
+--- /dev/null
++++ b/src/frontend/headless/CMakeLists.txt
+@@ -0,0 +1,3 @@
++# gen4-wpa headless test frontend (GPL-3.0-or-later)
++add_executable(melonds-headless main.cpp Platform.cpp fakenet.cpp)
++target_link_libraries(melonds-headless PRIVATE core)
+diff --git a/src/frontend/headless/Platform.cpp b/src/frontend/headless/Platform.cpp
+new file mode 100644
+index 00000000..8299f303
+--- /dev/null
++++ b/src/frontend/headless/Platform.cpp
+@@ -0,0 +1,215 @@
++/*
++    Headless platform layer for scripted tests (gen4-wpa).
++
++    This file is part of a modified copy of melonDS and is licensed under the
++    GNU General Public License, version 3 or (at your option) any later
++    version. See COPYING.
++*/
++
++#include <stdio.h>
++#include <stdarg.h>
++#include <string.h>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "Platform.h"
++#include "fakenet.h"
++
++namespace melonDS::Platform
++{
++
++int g_LogLevel = 1; // 0 debug, 1 info, 2 warn, 3 error
++std::string g_SavePath;
++
++void SignalStop(StopReason reason, void* userdata)
++{
++    fprintf(stderr, "[headless] emulator stop requested (%d)\n", (int)reason);
++}
++
++static std::string ModeString(FileMode mode, bool exists)
++{
++    std::string m;
++    if (mode & FileMode::Append)
++        m = (mode & FileMode::Read) ? "a+" : "a";
++    else if ((mode & FileMode::Read) && (mode & FileMode::Write))
++        m = ((mode & FileMode::Preserve) && exists) ? "r+" : "w+";
++    else if (mode & FileMode::Write)
++        m = ((mode & FileMode::Preserve) && exists) ? "r+" : "w";
++    else
++        m = "r";
++    if (!(mode & FileMode::Text))
++        m += "b";
++    return m;
++}
++
++FileHandle* OpenFile(const std::string& path, FileMode mode)
++{
++    if ((mode & (FileMode::ReadWrite | FileMode::Append)) == FileMode::None)
++        return nullptr;
++    struct stat st;
++    bool exists = stat(path.c_str(), &st) == 0;
++    if ((mode & FileMode::NoCreate) && !exists)
++        return nullptr;
++    FILE* f = fopen(path.c_str(), ModeString(mode, exists).c_str());
++    return reinterpret_cast<FileHandle*>(f);
++}
++
++std::string GetLocalFilePath(const std::string& filename) { return filename; }
++FileHandle* OpenLocalFile(const std::string& path, FileMode mode) { return OpenFile(path, mode); }
++bool CloseFile(FileHandle* file) { return fclose((FILE*)file) == 0; }
++bool IsEndOfFile(FileHandle* file) { return feof((FILE*)file) != 0; }
++bool FileReadLine(char* str, int count, FileHandle* file) { return fgets(str, count, (FILE*)file) != nullptr; }
++bool FileExists(const std::string& name) { struct stat st; return stat(name.c_str(), &st) == 0; }
++bool LocalFileExists(const std::string& name) { return FileExists(name); }
++bool CheckFileWritable(const std::string& filepath) { return access(filepath.c_str(), W_OK) == 0 || !FileExists(filepath); }
++bool CheckLocalFileWritable(const std::string& name) { return CheckFileWritable(name); }
++
++bool FileSeek(FileHandle* file, s64 offset, FileSeekOrigin origin)
++{
++    int o = origin == FileSeekOrigin::Start ? SEEK_SET : origin == FileSeekOrigin::Current ? SEEK_CUR : SEEK_END;
++    return fseek((FILE*)file, offset, o) == 0;
++}
++void FileRewind(FileHandle* file) { rewind((FILE*)file); }
++u64 FilePosition(FileHandle* file) { return ftell((FILE*)file); }
++u64 FileRead(void* data, u64 size, u64 count, FileHandle* file) { return fread(data, size, count, (FILE*)file); }
++bool FileFlush(FileHandle* file) { return fflush((FILE*)file) == 0; }
++u64 FileWrite(const void* data, u64 size, u64 count, FileHandle* file) { return fwrite(data, size, count, (FILE*)file); }
++u64 FileWriteFormatted(FileHandle* file, const char* fmt, ...)
++{
++    va_list args;
++    va_start(args, fmt);
++    int r = vfprintf((FILE*)file, fmt, args);
++    va_end(args);
++    return r < 0 ? 0 : r;
++}
++u64 FileLength(FileHandle* file)
++{
++    FILE* f = (FILE*)file;
++    long pos = ftell(f);
++    fseek(f, 0, SEEK_END);
++    long len = ftell(f);
++    fseek(f, pos, SEEK_SET);
++    return len;
++}
++
++void Log(LogLevel level, const char* fmt, ...)
++{
++    if ((int)level < g_LogLevel)
++        return;
++    va_list args;
++    va_start(args, fmt);
++    vfprintf(stderr, fmt, args);
++    va_end(args);
++}
++
++struct ThreadImpl { std::thread t; };
++Thread* Thread_Create(std::function<void()> func) { return (Thread*)new ThreadImpl{std::thread(func)}; }
++void Thread_Free(Thread* thread) { auto t = (ThreadImpl*)thread; if (t->t.joinable()) t->t.detach(); delete t; }
++void Thread_Wait(Thread* thread) { auto t = (ThreadImpl*)thread; if (t->t.joinable()) t->t.join(); }
++
++struct SemaImpl { std::mutex m; std::condition_variable cv; int count = 0; };
++Semaphore* Semaphore_Create() { return (Semaphore*)new SemaImpl; }
++void Semaphore_Free(Semaphore* s) { delete (SemaImpl*)s; }
++void Semaphore_Reset(Semaphore* s) { auto p = (SemaImpl*)s; std::lock_guard<std::mutex> l(p->m); p->count = 0; }
++void Semaphore_Wait(Semaphore* s)
++{
++    auto p = (SemaImpl*)s;
++    std::unique_lock<std::mutex> l(p->m);
++    p->cv.wait(l, [&] { return p->count > 0; });
++    p->count--;
++}
++bool Semaphore_TryWait(Semaphore* s, int timeout_ms)
++{
++    auto p = (SemaImpl*)s;
++    std::unique_lock<std::mutex> l(p->m);
++    if (!p->cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return p->count > 0; }))
++        return false;
++    p->count--;
++    return true;
++}
++void Semaphore_Post(Semaphore* s, int count)
++{
++    auto p = (SemaImpl*)s;
++    { std::lock_guard<std::mutex> l(p->m); p->count += count; }
++    p->cv.notify_all();
++}
++
++Mutex* Mutex_Create() { return (Mutex*)new std::mutex; }
++void Mutex_Free(Mutex* m) { delete (std::mutex*)m; }
++void Mutex_Lock(Mutex* m) { ((std::mutex*)m)->lock(); }
++void Mutex_Unlock(Mutex* m) { ((std::mutex*)m)->unlock(); }
++bool Mutex_TryLock(Mutex* m) { return ((std::mutex*)m)->try_lock(); }
++
++void Sleep(u64 usecs) { std::this_thread::sleep_for(std::chrono::microseconds(usecs)); }
++u64 GetMSCount()
++{
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++u64 GetUSCount()
++{
++    return std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++void WriteNDSSave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen, void* userdata)
++{
++    if (g_SavePath.empty())
++        return;
++    FILE* f = fopen(g_SavePath.c_str(), "wb");
++    if (!f)
++        return;
++    fwrite(savedata, 1, savelen, f);
++    fclose(f);
++}
++void WriteGBASave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen, void* userdata) {}
++void WriteFirmware(const Firmware& firmware, u32 writeoffset, u32 writelen, void* userdata)
++{
++    fprintf(stderr, "[headless] firmware write at %#x len %#x\n", writeoffset, writelen);
++    fakenet_on_firmware_write(writeoffset, writelen);
++}
++void WriteDateTime(int year, int month, int day, int hour, int minute, int second, void* userdata) {}
++
++void MP_Begin(void* userdata) {}
++void MP_End(void* userdata) {}
++int MP_SendPacket(u8* data, int len, u64 timestamp, void* userdata) { return len; }
++int MP_RecvPacket(u8* data, u64* timestamp, void* userdata) { return 0; }
++int MP_SendCmd(u8* data, int len, u64 timestamp, void* userdata) { return len; }
++int MP_SendReply(u8* data, int len, u64 timestamp, u16 aid, void* userdata) { return len; }
++int MP_SendAck(u8* data, int len, u64 timestamp, void* userdata) { return len; }
++int MP_RecvHostPacket(u8* data, u64* timestamp, void* userdata) { return 0; }
++u16 MP_RecvReplies(u8* data, u64 timestamp, u16 aidmask, void* userdata) { return 0; }
++
++int Net_SendPacket(u8* data, int len, void* userdata) { fakenet_send(data, len); return len; }
++int Net_RecvPacket(u8* data, void* userdata) { return fakenet_recv(data); }
++
++void Camera_Start(int num, void* userdata) {}
++void Camera_Stop(int num, void* userdata) {}
++void Camera_CaptureFrame(int num, u32* frame, int width, int height, bool yuv, void* userdata)
++{
++    memset(frame, 0, width * height * (yuv ? 2 : 4));
++}
++
++void Mic_Start(void* userdata) {}
++void Mic_Stop(void* userdata) {}
++int Mic_ReadInput(s16* data, int maxlength, void* userdata) { return 0; }
++
++AACDecoder* AAC_Init() { return nullptr; }
++void AAC_DeInit(AACDecoder* dec) {}
++bool AAC_Configure(AACDecoder* dec, int frequency, int channels) { return false; }
++bool AAC_DecodeFrame(AACDecoder* dec, const void* input, int inputlen, void* output, int outputlen) { return false; }
++
++bool Addon_KeyDown(KeyType type, void* userdata) { return false; }
++void Addon_RumbleStart(u32 len, void* userdata) {}
++void Addon_RumbleStop(void* userdata) {}
++float Addon_MotionQuery(MotionQueryType type, void* userdata) { return 0; }
++
++DynamicLibrary* DynamicLibrary_Load(const char* lib) { return nullptr; }
++void DynamicLibrary_Unload(DynamicLibrary* lib) {}
++void* DynamicLibrary_LoadFunction(DynamicLibrary* lib, const char* name) { return nullptr; }
++
++}
+diff --git a/src/frontend/headless/fakenet.cpp b/src/frontend/headless/fakenet.cpp
+new file mode 100644
+index 00000000..63903ee9
+--- /dev/null
++++ b/src/frontend/headless/fakenet.cpp
+@@ -0,0 +1,332 @@
++/*
++    Minimal fake network for headless tests (gen4-wpa).
++    Part of a modified copy of melonDS; GPL-3.0-or-later.
++*/
++
++#include "fakenet.h"
++
++#include <cstdio>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <vector>
++
++FakeNetStats g_fakenet;
++
++static std::mutex g_lock;
++static std::deque<std::vector<uint8_t>> g_rx;
++
++static const uint8_t kSrvMac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
++static const uint8_t kSrvIp[4] = { 10, 0, 0, 1 };
++static const uint8_t kCliIp[4] = { 10, 0, 0, 2 };
++static uint8_t g_cliMac[6];
++
++static uint16_t be16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
++static uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
++static void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
++static void put32(uint8_t* p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = (uint8_t)v; }
++
++static uint32_t csum_add(const uint8_t* p, size_t n, uint32_t sum = 0)
++{
++    for (size_t i = 0; i + 1 < n; i += 2)
++        sum += (p[i] << 8) | p[i + 1];
++    if (n & 1)
++        sum += p[n - 1] << 8;
++    return sum;
++}
++static uint16_t csum_fold(uint32_t sum)
++{
++    while (sum >> 16)
++        sum = (sum & 0xFFFF) + (sum >> 16);
++    return (uint16_t)~sum;
++}
++
++static void queue(const std::vector<uint8_t>& f)
++{
++    std::lock_guard<std::mutex> l(g_lock);
++    g_rx.push_back(f);
++}
++
++// Builds Ethernet + IPv4 around `l4` (protocol `proto`) and queues it.
++static void send_ip(uint8_t proto, const uint8_t* dst_ip, const uint8_t* dst_mac,
++                    const std::vector<uint8_t>& l4)
++{
++    std::vector<uint8_t> f(14 + 20 + l4.size());
++    memcpy(&f[0], dst_mac, 6);
++    memcpy(&f[6], kSrvMac, 6);
++    put16(&f[12], 0x0800);
++    uint8_t* ip = &f[14];
++    ip[0] = 0x45;
++    put16(ip + 2, (uint16_t)(20 + l4.size()));
++    static uint16_t id = 1;
++    put16(ip + 4, id++);
++    ip[8] = 64;
++    ip[9] = proto;
++    memcpy(ip + 12, kSrvIp, 4);
++    memcpy(ip + 16, dst_ip, 4);
++    put16(ip + 10, csum_fold(csum_add(ip, 20)));
++    memcpy(ip + 20, l4.data(), l4.size());
++
++    // L4 checksum
++    uint8_t pseudo[12];
++    memcpy(pseudo, kSrvIp, 4);
++    memcpy(pseudo + 4, dst_ip, 4);
++    pseudo[8] = 0;
++    pseudo[9] = proto;
++    put16(pseudo + 10, (uint16_t)l4.size());
++    uint8_t* l = ip + 20;
++    if (proto == 6)
++    {
++        put16(l + 16, 0);
++        put16(l + 16, csum_fold(csum_add(l, l4.size(), csum_add(pseudo, 12))));
++    }
++    else if (proto == 17)
++    {
++        put16(l + 6, 0);
++        uint16_t c = csum_fold(csum_add(l, l4.size(), csum_add(pseudo, 12)));
++        put16(l + 6, c ? c : 0xFFFF);
++    }
++    else if (proto == 1)
++    {
++        put16(l + 2, 0);
++        put16(l + 2, csum_fold(csum_add(l, l4.size())));
++    }
++    queue(f);
++}
++
++static std::vector<uint8_t> udp(uint16_t sport, uint16_t dport, const std::vector<uint8_t>& payload)
++{
++    std::vector<uint8_t> u(8 + payload.size());
++    put16(&u[0], sport);
++    put16(&u[2], dport);
++    put16(&u[4], (uint16_t)u.size());
++    memcpy(&u[8], payload.data(), payload.size());
++    return u;
++}
++
++// ---------------------------------------------------------------------------
++
++static void handle_dhcp(const uint8_t* b, size_t n)
++{
++    if (n < 240 || be32(b + 236) != 0x63825363)
++        return;
++    int type = 0;
++    for (size_t i = 240; i + 1 < n;)
++    {
++        uint8_t opt = b[i];
++        if (opt == 255) break;
++        if (opt == 0) { i++; continue; }
++        uint8_t l = b[i + 1];
++        if (opt == 53 && l >= 1) type = b[i + 2];
++        i += 2 + l;
++    }
++    int reply;
++    if (type == 1) { reply = 2; g_fakenet.dhcp_discover++; }
++    else if (type == 3) { reply = 5; g_fakenet.dhcp_request++; }
++    else return;
++    fprintf(stderr, "[net] DHCP %s -> %s\n", type == 1 ? "DISCOVER" : "REQUEST", reply == 2 ? "OFFER" : "ACK");
++
++    std::vector<uint8_t> r(240, 0);
++    r[0] = 2; r[1] = 1; r[2] = 6;
++    memcpy(&r[4], b + 4, 4);       // xid
++    memcpy(&r[10], b + 10, 2);     // flags
++    memcpy(&r[16], kCliIp, 4);     // yiaddr
++    memcpy(&r[20], kSrvIp, 4);     // siaddr
++    memcpy(&r[28], b + 28, 16);    // chaddr
++    put32(&r[236], 0x63825363);
++    const uint8_t opts[] = {
++        53, 1, (uint8_t)reply,
++        54, 4, 10, 0, 0, 1,
++        51, 4, 0, 0, 0x0E, 0x10,
++        1, 4, 255, 255, 255, 0,
++        3, 4, 10, 0, 0, 1,
++        6, 4, 10, 0, 0, 1,
++        255
++    };
++    r.insert(r.end(), opts, opts + sizeof(opts));
++    static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
++    static const uint8_t bcast_ip[4] = { 255, 255, 255, 255 };
++    send_ip(17, bcast_ip, bcast_mac, udp(67, 68, r));
++}
++
++static void handle_dns(const uint8_t* ip, const uint8_t* u, size_t n)
++{
++    if (n < 12) return;
++    g_fakenet.dns_queries++;
++    size_t q = 12;
++    std::string name;
++    while (q < n && u[q])
++    {
++        if (!name.empty()) name += '.';
++        name.append((const char*)u + q + 1, u[q]);
++        q += u[q] + 1;
++    }
++    q += 5; // terminator + qtype + qclass
++    if (q > n) return;
++    fprintf(stderr, "[net] DNS query %s -> 10.0.0.1\n", name.c_str());
++    std::vector<uint8_t> r(u, u + q);
++    r[2] = 0x81; r[3] = 0x80;       // response, recursion available
++    put16(&r[6], 1);                // ancount
++    put16(&r[8], 0); put16(&r[10], 0);
++    const uint8_t ans[] = { 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1 };
++    r.insert(r.end(), ans, ans + sizeof(ans));
++    send_ip(17, ip + 12, g_cliMac, udp(53, be16(u - 8), r));
++}
++
++// --- one TCP connection at a time is enough for the connection test ------
++
++struct TcpConn
++{
++    bool open = false;
++    uint16_t cport = 0, sport = 0;
++    uint32_t snd_nxt = 0, rcv_nxt = 0;
++    std::string req;
++    bool responded = false;
++    uint8_t cip[4];
++};
++static TcpConn g_tcp;
++
++static void tcp_send(uint8_t flags, const std::string& data)
++{
++    std::vector<uint8_t> t(20 + data.size());
++    put16(&t[0], g_tcp.sport);
++    put16(&t[2], g_tcp.cport);
++    put32(&t[4], g_tcp.snd_nxt);
++    put32(&t[8], g_tcp.rcv_nxt);
++    t[12] = 5 << 4;
++    t[13] = flags;
++    put16(&t[14], 4096);
++    memcpy(&t[20], data.data(), data.size());
++    send_ip(6, g_tcp.cip, g_cliMac, t);
++    g_tcp.snd_nxt += (uint32_t)data.size() + ((flags & 0x03) ? 1 : 0); // SYN/FIN
++}
++
++static void handle_tcp(const uint8_t* ip, const uint8_t* t, size_t n)
++{
++    if (n < 20) return;
++    uint16_t sport = be16(t), dport = be16(t + 2);
++    uint32_t seq = be32(t + 4);
++    uint8_t flags = t[13];
++    size_t hl = (t[12] >> 4) * 4;
++    const uint8_t* data = t + hl;
++    size_t dlen = n > hl ? n - hl : 0;
++
++    if (flags & 0x02) // SYN
++    {
++        g_fakenet.tcp_syn++;
++        g_tcp = TcpConn();
++        g_tcp.open = true;
++        g_tcp.cport = sport;
++        g_tcp.sport = dport;
++        memcpy(g_tcp.cip, ip + 12, 4);
++        g_tcp.rcv_nxt = seq + 1;
++        g_tcp.snd_nxt = 0x1000;
++        fprintf(stderr, "[net] TCP SYN to port %u\n", dport);
++        tcp_send(0x12, ""); // SYN|ACK
++        return;
++    }
++    if (!g_tcp.open || sport != g_tcp.cport)
++        return;
++    if (dlen && seq == g_tcp.rcv_nxt)
++    {
++        g_tcp.req.append((const char*)data, dlen);
++        g_tcp.rcv_nxt += (uint32_t)dlen;
++        tcp_send(0x10, ""); // ACK
++        if (!g_tcp.responded && g_tcp.req.find("\r\n\r\n") != std::string::npos)
++        {
++            g_fakenet.http_requests++;
++            std::string first = g_tcp.req.substr(0, g_tcp.req.find("\r\n"));
++            fprintf(stderr, "[net] HTTP %s\n", first.c_str());
++            std::string body = "<html><head><title>HTML Page</title></head><body bgcolor=\"#FFFFFF\">"
++                               "This is test.html page</body></html>";
++            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
++                               "X-Organization: Nintendo\r\nConnection: close\r\nContent-Length: " +
++                               std::to_string(body.size()) + "\r\n\r\n" + body;
++            tcp_send(0x18, resp);   // PSH|ACK
++            tcp_send(0x11, "");     // FIN|ACK
++            g_tcp.responded = true;
++        }
++    }
++    if (flags & 0x01) // FIN from client
++    {
++        g_tcp.rcv_nxt = seq + (uint32_t)dlen + 1;
++        tcp_send(0x10, "");
++        g_tcp.open = false;
++    }
++}
++
++void fakenet_send(const uint8_t* f, int len)
++{
++    g_fakenet.frames_tx++;
++    if (len < 14) return;
++    memcpy(g_cliMac, f + 6, 6);
++    uint16_t type = be16(f + 12);
++    const uint8_t* p = f + 14;
++    size_t n = len - 14;
++
++    if (type == 0x0806 && n >= 28 && be16(p + 6) == 1)
++    {
++        g_fakenet.arp++;
++        // Answer for anything that is not the client itself
++        if (memcmp(p + 24, kCliIp, 4) == 0) return;
++        std::vector<uint8_t> r(14 + 28);
++        memcpy(&r[0], f + 6, 6);
++        memcpy(&r[6], kSrvMac, 6);
++        put16(&r[12], 0x0806);
++        uint8_t* a = &r[14];
++        memcpy(a, p, 6);
++        put16(a + 6, 2);
++        memcpy(a + 8, kSrvMac, 6);
++        memcpy(a + 14, p + 24, 4);
++        memcpy(a + 18, p + 8, 6);
++        memcpy(a + 24, p + 14, 4);
++        queue(r);
++        return;
++    }
++    if (type != 0x0800 || n < 20)
++    {
++        fprintf(stderr, "[net] frame type %04x len %d\n", type, len);
++        return;
++    }
++
++    size_t ihl = (p[0] & 0xF) * 4;
++    size_t tot = be16(p + 2);
++    if (tot > n) tot = n;
++    const uint8_t* l4 = p + ihl;
++    size_t l4n = tot > ihl ? tot - ihl : 0;
++    uint8_t proto = p[9];
++
++    if (proto == 17 && l4n >= 8)
++    {
++        uint16_t dport = be16(l4 + 2);
++        if (dport == 67) handle_dhcp(l4 + 8, l4n - 8);
++        else if (dport == 53) handle_dns(p, l4 + 8, l4n - 8);
++        else fprintf(stderr, "[net] UDP to port %u\n", dport);
++    }
++    else if (proto == 6)
++    {
++        handle_tcp(p, l4, l4n);
++    }
++    else if (proto == 1 && l4n >= 8 && l4[0] == 8)
++    {
++        std::vector<uint8_t> r(l4, l4 + l4n);
++        r[0] = 0;
++        send_ip(1, p + 12, g_cliMac, r);
++    }
++}
++
++int fakenet_recv(uint8_t* frame)
++{
++    std::lock_guard<std::mutex> l(g_lock);
++    if (g_rx.empty()) return 0;
++    std::vector<uint8_t> f = std::move(g_rx.front());
++    g_rx.pop_front();
++    memcpy(frame, f.data(), f.size());
++    return (int)f.size();
++}
++
++void fakenet_on_firmware_write(uint32_t, uint32_t)
++{
++    g_fakenet.firmware_writes++;
++}
+diff --git a/src/frontend/headless/fakenet.h b/src/frontend/headless/fakenet.h
+new file mode 100644
+index 00000000..ab4167a9
+--- /dev/null
++++ b/src/frontend/headless/fakenet.h
+@@ -0,0 +1,28 @@
++/*
++    Minimal fake network for headless tests (gen4-wpa): ARP, DHCP, DNS,
++    ICMP echo and a one-shot HTTP server, so a game can complete Nintendo's
++    connection test without real network access.
++
++    Part of a modified copy of melonDS; GPL-3.0-or-later.
++*/
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++void fakenet_send(const uint8_t* frame, int len);   // console -> network
++int fakenet_recv(uint8_t* frame);                   // network -> console
++void fakenet_on_firmware_write(uint32_t off, uint32_t len);
++
++struct FakeNetStats
++{
++    int frames_tx = 0;
++    int dhcp_discover = 0;
++    int dhcp_request = 0;
++    int dns_queries = 0;
++    int tcp_syn = 0;
++    int http_requests = 0;
++    int arp = 0;
++    int firmware_writes = 0;
++};
++extern FakeNetStats g_fakenet;
+diff --git a/src/frontend/headless/main.cpp b/src/frontend/headless/main.cpp
+new file mode 100644
+index 00000000..ea529014
+--- /dev/null
++++ b/src/frontend/headless/main.cpp
+@@ -0,0 +1,427 @@
++/*
++    Headless scripted runner for melonDS (gen4-wpa test harness).
++    Part of a modified copy of melonDS; GPL-3.0-or-later.
++
++    melonds-headless --rom ROM --bios9i F --bios7i F --firmware F
++                     [--ntr-dsi] [--script FILE] [--frames N]
++                     [--shots DIR] [--log-level N]
++
++    Script lines:  <frame> <command> [args]
++      press KEY[+KEY...] [nframes]   hold keys (A B X Y L R START SELECT UP DOWN LEFT RIGHT)
++      touch X Y [nframes]            touch the bottom screen
++      shot NAME                      write DIR/NAME.png (both screens)
++      peek ADDR LEN                  hex dump ARM7-visible memory to stderr
++      dump ADDR LEN FILE             write ARM7-visible memory to a file
++      stats                          print fake network counters
++      quit                           stop
++*/
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "DSi.h"
++#include "NDS.h"
++#include "NDSCart.h"
++#include "Platform.h"
++#include "SPI_Firmware.h"
++#include "Savestate.h"
++#include "fakenet.h"
++
++using namespace melonDS;
++
++namespace melonDS::Platform { extern int g_LogLevel; extern std::string g_SavePath; }
++
++static std::vector<u8> read_file(const std::string& p)
++{
++    std::ifstream f(p, std::ios::binary);
++    if (!f) { fprintf(stderr, "cannot read %s\n", p.c_str()); exit(2); }
++    return std::vector<u8>((std::istreambuf_iterator<char>(f)), {});
++}
++
++// --- minimal PNG writer (stored deflate blocks) -----------------------------
++
++static u32 crc_table[256];
++static void crc_init()
++{
++    for (u32 n = 0; n < 256; n++)
++    {
++        u32 c = n;
++        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++        crc_table[n] = c;
++    }
++}
++static u32 crc32(const u8* b, size_t n, u32 c = 0xFFFFFFFF)
++{
++    for (size_t i = 0; i < n; i++) c = crc_table[(c ^ b[i]) & 0xFF] ^ (c >> 8);
++    return c;
++}
++static void be32w(std::vector<u8>& v, u32 x) { v.push_back(x >> 24); v.push_back(x >> 16); v.push_back(x >> 8); v.push_back(x); }
++static void chunk(std::vector<u8>& out, const char* type, const std::vector<u8>& data)
++{
++    be32w(out, (u32)data.size());
++    std::vector<u8> td(type, type + 4);
++    td.insert(td.end(), data.begin(), data.end());
++    out.insert(out.end(), td.begin(), td.end());
++    be32w(out, crc32(td.data(), td.size()) ^ 0xFFFFFFFF);
++}
++static void write_png(const std::string& path, const u32* top, const u32* bot)
++{
++    const int W = 256, H = 384;
++    std::vector<u8> raw;
++    for (int y = 0; y < H; y++)
++    {
++        raw.push_back(0);
++        const u32* row = (y < 192) ? top + y * W : bot + (y - 192) * W;
++        for (int x = 0; x < W; x++)
++        {
++            u32 v = row[x];
++            raw.push_back((v >> 16) & 0xFF);
++            raw.push_back((v >> 8) & 0xFF);
++            raw.push_back(v & 0xFF);
++        }
++    }
++    std::vector<u8> z = { 0x78, 0x01 };
++    size_t pos = 0;
++    while (pos < raw.size())
++    {
++        size_t n = std::min<size_t>(65535, raw.size() - pos);
++        z.push_back(pos + n == raw.size() ? 1 : 0);
++        z.push_back(n & 0xFF); z.push_back(n >> 8);
++        z.push_back(~n & 0xFF); z.push_back((~n >> 8) & 0xFF);
++        z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n);
++        pos += n;
++    }
++    u32 a = 1, b = 0;
++    for (u8 c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
++    be32w(z, (b << 16) | a);
++
++    std::vector<u8> png = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
++    std::vector<u8> ihdr;
++    be32w(ihdr, W); be32w(ihdr, H);
++    ihdr.insert(ihdr.end(), { 8, 2, 0, 0, 0 });
++    chunk(png, "IHDR", ihdr);
++    chunk(png, "IDAT", z);
++    chunk(png, "IEND", {});
++    FILE* f = fopen(path.c_str(), "wb");
++    fwrite(png.data(), 1, png.size(), f);
++    fclose(f);
++}
++
++// --- script ------------------------------------------------------------------
++
++struct Cmd { int frame; std::vector<std::string> args; };
++
++static u32 key_bit(const std::string& k)
++{
++    static const std::map<std::string, int> m = {
++        {"A", 0}, {"B", 1}, {"SELECT", 2}, {"START", 3}, {"RIGHT", 4}, {"LEFT", 5},
++        {"UP", 6}, {"DOWN", 7}, {"R", 8}, {"L", 9}, {"X", 10}, {"Y", 11}};
++    auto it = m.find(k);
++    if (it == m.end()) { fprintf(stderr, "unknown key %s\n", k.c_str()); exit(2); }
++    return 1u << it->second;
++}
++
++int main(int argc, char** argv)
++{
++    std::string rom, b9i, b7i, fw, script, shots = ".";
++    int frames = 600;
++    int start_frame = 0;
++    std::string load_state;
++    bool ntrdsi = false;
++    for (int i = 1; i < argc; i++)
++    {
++        std::string a = argv[i];
++        auto next = [&]() { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); } return std::string(argv[++i]); };
++        if (a == "--rom") rom = next();
++        else if (a == "--bios9i") b9i = next();
++        else if (a == "--bios7i") b7i = next();
++        else if (a == "--firmware") fw = next();
++        else if (a == "--script") script = next();
++        else if (a == "--frames") frames = atoi(next().c_str());
++        else if (a == "--shots") shots = next();
++        else if (a == "--ntr-dsi") ntrdsi = true;
++        else if (a == "--save") Platform::g_SavePath = next();
++        else if (a == "--load-state") load_state = next();
++        else if (a == "--start-frame") start_frame = atoi(next().c_str());
++        else if (a == "--log-level") Platform::g_LogLevel = atoi(next().c_str());
++        else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
++    }
++    if (rom.empty() || b9i.empty() || b7i.empty() || fw.empty())
++    {
++        fprintf(stderr, "usage: %s --rom R --bios9i F --bios7i F --firmware F [--ntr-dsi] [--script S] [--frames N] [--shots DIR]\n", argv[0]);
++        return 2;
++    }
++    crc_init();
++
++    std::vector<Cmd> cmds;
++    if (!script.empty())
++    {
++        std::ifstream f(script);
++        std::string line;
++        while (std::getline(f, line))
++        {
++            auto h = line.find('#');
++            if (h != std::string::npos) line = line.substr(0, h);
++            std::istringstream ss(line);
++            Cmd c;
++            if (!(ss >> c.frame)) continue;
++            std::string w;
++            while (ss >> w) c.args.push_back(w);
++            if (!c.args.empty()) cmds.push_back(c);
++        }
++    }
++
++    auto v9 = read_file(b9i), v7 = read_file(b7i), vf = read_file(fw), vr = read_file(rom);
++
++    DSiArgs args;
++    args.JIT = std::nullopt;
++    args.ARM9iBIOS = std::make_unique<DSiBIOSImage>();
++    args.ARM7iBIOS = std::make_unique<DSiBIOSImage>();
++    memcpy(args.ARM9iBIOS->data(), v9.data(), std::min(v9.size(), args.ARM9iBIOS->size()));
++    memcpy(args.ARM7iBIOS->data(), v7.data(), std::min(v7.size(), args.ARM7iBIOS->size()));
++    args.Firmware = Firmware(vf.data(), (u32)vf.size());
++
++    DSi* dsi = new DSi(std::move(args), nullptr);
++    dsi->NTRDSiMode = ntrdsi;
++
++    auto romdata = std::make_unique<u8[]>(vr.size());
++    memcpy(romdata.get(), vr.data(), vr.size());
++    std::optional<NDSCart::NDSCartArgs> cartargs = std::nullopt;
++    if (!Platform::g_SavePath.empty() && Platform::FileExists(Platform::g_SavePath))
++    {
++        auto sv = read_file(Platform::g_SavePath);
++        NDSCart::NDSCartArgs ca;
++        ca.SRAM = std::make_unique<u8[]>(sv.size());
++        memcpy(ca.SRAM.get(), sv.data(), sv.size());
++        ca.SRAMLength = (u32)sv.size();
++        cartargs = std::move(ca);
++        fprintf(stderr, "[headless] loaded save %s (%zu bytes)\n", Platform::g_SavePath.c_str(), sv.size());
++    }
++    auto cart = NDSCart::ParseROM(std::move(romdata), (u32)vr.size(), nullptr, std::move(cartargs));
++    if (!cart) { fprintf(stderr, "failed to parse ROM\n"); return 1; }
++
++    dsi->Reset();
++    dsi->NTRDSiMode = ntrdsi;
++    dsi->SetNDSCart(std::move(cart));
++    dsi->NDS::SetupDirectBoot(rom);
++    dsi->Start();
++
++    if (!load_state.empty())
++    {
++        auto buf = read_file(load_state);
++        Savestate st(buf.data(), (u32)buf.size(), false);
++        if (!dsi->NDS::DoSavestate(&st) || st.Error)
++        {
++            fprintf(stderr, "failed to load state %s\n", load_state.c_str());
++            return 1;
++        }
++        fprintf(stderr, "[headless] loaded state %s, continuing at frame %d\n", load_state.c_str(), start_frame);
++    }
++
++    struct Hold { u32 keys; int until; };
++    std::vector<Hold> holds;
++    int touch_until = -1, tx = 0, ty = 0;
++
++    for (int frame = start_frame; frame < frames; frame++)
++    {
++        void *fbtop = nullptr, *fbbot = nullptr;
++        dsi->GPU.GetFramebuffers(&fbtop, &fbbot);
++        auto pixel = [&](int x, int y) -> u32 {
++            if (x < 0 || x >= 256 || y < 0 || y >= 384 || !fbtop) return 0;
++            const u32* fb = (y < 192) ? (const u32*)fbtop : (const u32*)fbbot;
++            return fb[(y % 192) * 256 + x] & 0xFFFFFF;
++        };
++        auto near = [](u32 a, u32 b, int tol) {
++            for (int sh = 0; sh < 24; sh += 8)
++            {
++                int d = (int)((a >> sh) & 0xFF) - (int)((b >> sh) & 0xFF);
++                if (d < -tol || d > tol) return false;
++            }
++            return true;
++        };
++        for (auto& c0 : cmds)
++        {
++            if (c0.frame != frame) continue;
++            Cmd c = c0;
++            // Conditions: "ifpix X Y RRGGBB TOL ..." and
++            // "ifrect X0 Y0 X1 Y1 RRGGBB TOL ..." (any pixel), "ifnot..." negated.
++            bool ok = true;
++            while (ok && !c.args.empty() && c.args[0].rfind("if", 0) == 0)
++            {
++                std::string cond = c.args[0];
++                bool neg = cond.rfind("ifnot", 0) == 0;
++                bool hit = false;
++                size_t used;
++                if (cond == "ifpix" || cond == "ifnotpix")
++                {
++                    int x = atoi(c.args.at(1).c_str()), y = atoi(c.args.at(2).c_str());
++                    u32 col = strtoul(c.args.at(3).c_str(), nullptr, 16);
++                    int tol = atoi(c.args.at(4).c_str());
++                    hit = near(pixel(x, y), col, tol);
++                    used = 5;
++                }
++                else
++                {
++                    int x0 = atoi(c.args.at(1).c_str()), y0 = atoi(c.args.at(2).c_str());
++                    int x1 = atoi(c.args.at(3).c_str()), y1 = atoi(c.args.at(4).c_str());
++                    u32 col = strtoul(c.args.at(5).c_str(), nullptr, 16);
++                    int tol = atoi(c.args.at(6).c_str());
++                    for (int y = y0; y <= y1 && !hit; y++)
++                        for (int x = x0; x <= x1 && !hit; x++)
++                            hit = near(pixel(x, y), col, tol);
++                    used = 7;
++                }
++                ok = neg ? !hit : hit;
++                c.args.erase(c.args.begin(), c.args.begin() + used);
++            }
++            if (!ok || c.args.empty()) continue;
++            const std::string& op = c.args[0];
++            if (getenv("HEADLESS_TRACE") && (op == "press" || op == "touch"))
++            {
++                fprintf(stderr, "[input] frame %d:", frame);
++                for (auto& a : c.args) fprintf(stderr, " %s", a.c_str());
++                fprintf(stderr, "\n");
++            }
++            if (op == "press")
++            {
++                u32 keys = 0;
++                std::stringstream ks(c.args.at(1));
++                std::string k;
++                while (std::getline(ks, k, '+')) keys |= key_bit(k);
++                int n = c.args.size() > 2 ? atoi(c.args[2].c_str()) : 4;
++                holds.push_back({keys, frame + n});
++            }
++            else if (op == "touch")
++            {
++                tx = atoi(c.args.at(1).c_str());
++                ty = atoi(c.args.at(2).c_str());
++                touch_until = frame + (c.args.size() > 3 ? atoi(c.args[3].c_str()) : 4);
++            }
++            else if (op == "shot")
++            {
++                void *top, *bot;
++                if (dsi->GPU.GetFramebuffers(&top, &bot))
++                    write_png(shots + "/" + c.args.at(1) + ".png", (u32*)top, (u32*)bot);
++                fprintf(stderr, "[headless] frame %d: shot %s\n", frame, c.args.at(1).c_str());
++            }
++            else if (op == "threads")
++            {
++                // threads INFOPTR NEXTOFF: walk a NitroSDK OSThread list.
++                // INFOPTR is 0x027FFFA0 (ARM9) or 0x027FFFA4 (ARM7); NEXTOFF is
++                // the offset of OSThread.next (0x68 on ARM9, 0x48 on ARM7).
++                u32 infop = strtoul(c.args.at(1).c_str(), nullptr, 0);
++                u32 nextoff = strtoul(c.args.at(2).c_str(), nullptr, 0);
++                u32 info = dsi->ARM7Read32(infop);
++                u32 cur = dsi->ARM7Read32(info + 4);
++                u32 t = dsi->ARM7Read32(info + 8);
++                fprintf(stderr, "[threads] frame %d info %08X current %08X\n", frame, info, cur);
++                for (int n = 0; t && n < 64; n++)
++                {
++                    fprintf(stderr, "  %08X id %2u prio %2u state %u pc %08X lr %08X sp %08X q %08X\n",
++                            t, dsi->ARM7Read32(t + nextoff + 4), dsi->ARM7Read32(t + nextoff + 8),
++                            dsi->ARM7Read32(t + nextoff - 4), dsi->ARM7Read32(t + 0x40) - 4,
++                            dsi->ARM7Read32(t + 0x3C), dsi->ARM7Read32(t + 0x38),
++                            dsi->ARM7Read32(t + nextoff + 16));
++                    t = dsi->ARM7Read32(t + nextoff);
++                }
++            }
++            else if (op == "stack9")
++            {
++                // stack9 ADDR WORDS: dump ARM9 memory (DTCM-aware) as words
++                u32 addr = strtoul(c.args.at(1).c_str(), nullptr, 0);
++                u32 n = strtoul(c.args.at(2).c_str(), nullptr, 0);
++                fprintf(stderr, "[stack9] frame %d %08X:", frame, addr);
++                for (u32 i = 0; i < n; i++)
++                {
++                    u32 a = addr + 4 * i;
++                    u32 w;
++                    if ((a & dsi->ARM9.DTCMMask) == dsi->ARM9.DTCMBase)
++                        w = *(u32*)&dsi->ARM9.DTCM[a & 0x3FFC];
++                    else
++                        w = dsi->ARM9Read32(a);
++                    fprintf(stderr, "%s%08X", (i % 8) ? " " : "\n  ", w);
++                }
++                fprintf(stderr, "\n");
++            }
++            else if (op == "poke")
++            {
++                // poke ADDR VALUE: 32-bit write on the ARM7 bus
++                u32 addr = strtoul(c.args.at(1).c_str(), nullptr, 0);
++                u32 val = strtoul(c.args.at(2).c_str(), nullptr, 0);
++                dsi->ARM7Write32(addr, val);
++                fprintf(stderr, "[poke] %08X <- %08X (now %08X)\n", addr, val, dsi->ARM7Read32(addr));
++            }
++            else if (op == "peek" || op == "dump")
++            {
++                u32 addr = strtoul(c.args.at(1).c_str(), nullptr, 0);
++                u32 len = strtoul(c.args.at(2).c_str(), nullptr, 0);
++                std::vector<u8> buf(len);
++                for (u32 i = 0; i < len; i += 4)
++                {
++                    u32 w = dsi->ARM7Read32(addr + i);
++                    memcpy(&buf[i], &w, std::min<u32>(4, len - i));
++                }
++                if (op == "dump")
++                {
++                    FILE* f = fopen(c.args.at(3).c_str(), "wb");
++                    fwrite(buf.data(), 1, len, f);
++                    fclose(f);
++                }
++                else
++                {
++                    fprintf(stderr, "[peek] frame %d %08X:", frame, addr);
++                    for (u32 i = 0; i < len; i++)
++                        fprintf(stderr, "%s%02X", (i % 16) ? " " : "\n  ", buf[i]);
++                    fprintf(stderr, "\n");
++                }
++            }
++            else if (op == "regs")
++            {
++                fprintf(stderr, "[regs] frame %d ARM9 PC=%08X LR=%08X SP=%08X CPSR=%08X | ARM7 PC=%08X LR=%08X SP=%08X CPSR=%08X\n",
++                        frame, dsi->ARM9.R[15], dsi->ARM9.R[14], dsi->ARM9.R[13], dsi->ARM9.CPSR,
++                        dsi->ARM7.R[15], dsi->ARM7.R[14], dsi->ARM7.R[13], dsi->ARM7.CPSR);
++            }
++            else if (op == "state")
++            {
++                Savestate st;
++                dsi->NDS::DoSavestate(&st);
++                FILE* f = fopen(c.args.at(1).c_str(), "wb");
++                fwrite(st.Buffer(), 1, st.Length(), f);
++                fclose(f);
++                fprintf(stderr, "[headless] frame %d: saved state %s\n", frame, c.args.at(1).c_str());
++            }
++            else if (op == "stats")
++            {
++                fprintf(stderr, "[stats] frame %d tx=%d arp=%d dhcp_disc=%d dhcp_req=%d dns=%d syn=%d http=%d fwwrites=%d\n",
++                        frame, g_fakenet.frames_tx, g_fakenet.arp, g_fakenet.dhcp_discover,
++                        g_fakenet.dhcp_request, g_fakenet.dns_queries, g_fakenet.tcp_syn,
++                        g_fakenet.http_requests, g_fakenet.firmware_writes);
++            }
++            else if (op == "quit")
++            {
++                frames = frame;
++            }
++        }
++
++        u32 pressed = 0;
++        for (auto& h : holds)
++            if (frame < h.until) pressed |= h.keys;
++        dsi->SetKeyMask(0xFFF & ~pressed);
++        if (frame < touch_until) dsi->TouchScreen(tx, ty);
++        else dsi->ReleaseScreen();
++
++        dsi->RunFrame();
++    }
++
++    fprintf(stderr, "[stats] end tx=%d arp=%d dhcp_disc=%d dhcp_req=%d dns=%d syn=%d http=%d fwwrites=%d\n",
++            g_fakenet.frames_tx, g_fakenet.arp, g_fakenet.dhcp_discover, g_fakenet.dhcp_request,
++            g_fakenet.dns_queries, g_fakenet.tcp_syn, g_fakenet.http_requests, g_fakenet.firmware_writes);
++    delete dsi;
++    return 0;
++}
+-- 
+2.43.0
+

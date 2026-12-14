@@ -1,0 +1,27 @@
+# Never commit game ROMs, console dumps or anything derived from them.
+*.nds
+*.srl
+*.dsi
+*.app
+*.bin
+*.sav
+*.img
+roms/
+dumps/
+nand/
+work/
+
+# Build output
+build/
+tools/bin/
+*.o
+*.elf
+*.map
+
+# Host test binaries
+tests/test_crypto
+tests/test_eapol
+tests/test_apcfg
+
+__pycache__/
+*.pyc
