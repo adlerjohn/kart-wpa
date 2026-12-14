@@ -104,9 +104,10 @@ carries only the kart-wpa code and header fields.
 
 | What | How |
 | --- | --- |
-| Crypto primitives | Known-answer tests (FIPS, RFC 2202, IEEE 802.11i, RFC 3394, RFC 6229) |
+| Crypto primitives | Known-answer tests (FIPS, RFC 2202, IEEE 802.11i, RFC 3394, RFC 6229), plus SHA-1 padding boundaries and PBKDF2 key lengths 63, 64 and 100 against Python's `hashlib` |
 | EAPOL supplicant | Simulated authenticator: 5 cipher/protocol combinations, forged/replayed frames, rekey |
 | AP virtualization | Simulated 128 KB DSi flash, including DWC-style read-modify-write/verify |
+| ARM7 payload | Builds with `-Werror` for the USA dump; `apcfg.c` also with `-Wstack-usage=256` (SPI thread stack) |
 | ARM7 structures | Every `WMStatus` offset, request and callback layout the payload uses, read from the game's own handlers |
 | Download play | Build-time check that the patched ROM sends the same program as the clean ROM; RAM header checked after boot in the emulator (DS and DSi mode). A two-console download has not been run |
 | End to end (emulator) | Modified melonDS, USA dump: Test Connection succeeds against an open AP, a WPA2-PSK AP (PMK stored, and passphrase only) and an open DS connection 1; a wrong passphrase fails with error 51300 and sends no data; Nintendo WFC Match (the game's online code) reaches DHCP/DNS/TCP through a WPA2-PSK AP; DS mode uses the original NTR wireless code for both |

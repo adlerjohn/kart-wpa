@@ -99,9 +99,12 @@ The NVRAM hooks run on the game's SPI thread (created at 0x038016F4 with a
 512-byte stack). gen4-wpa's `apcfg_load`, which runs on the first read, kept
 about 2.2 KB of slot buffers on the stack. In Mario Kart DS this overflow
 killed the ARM7 at boot in DSi mode (a white screen). The buffers are now
-static (`apcfg_load` uses 56 bytes of stack). gen4-wpa has the same code; in
-the Pokémon games the overflow evidently lands somewhere harmless, but it is
-an overflow there too.
+static (`apcfg_load` uses 56 bytes of stack), and `arm7/Makefile` builds
+`apcfg.c` with `-Wstack-usage=256`, so the build fails if large buffers come
+back (the old version reports "stack usage is 2256 bytes"). NitroSDK 4.2 also
+gives the SPI thread 512 bytes (`SPI_THREAD_STACK_SIZE`), so gen4-wpa had the
+same overflow without a visible crash; it is fixed there too
+([adlerjohn/gen4-wpa#3](https://github.com/adlerjohn/gen4-wpa/pull/3)).
 
 ### 4. Who calls `WM_StartScanEx`
 
