@@ -44,6 +44,9 @@ $(OUT)/obj/%.o: src/%.c $(SYMS) $(wildcard src/*.h src/crypto/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# PBKDF2 runs entirely in SHA-1: optimise the hash code for speed.
+$(OUT)/obj/crypto/sha1_md5.o: CFLAGS := $(subst -Os,-O2,$(CFLAGS))
+
 $(OUT)/obj/%.o: src/%.S
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -c -o $@ $<

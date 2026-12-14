@@ -1,95 +1,171 @@
-# Mario Kart DS: what carries over from gen4-wpa, and what has to be checked
+# Mario Kart DS: findings
 
-The approach, payload and tools come from
-[gen4-wpa](https://github.com/adlerjohn/gen4-wpa) (commit `8858243`), which
-patches six Gen IV Pokémon games and passes end-to-end tests for all of them
-in a modified melonDS. Its design and research notes
-([DESIGN.md](https://github.com/adlerjohn/gen4-wpa/blob/main/docs/DESIGN.md),
-[research/](https://github.com/adlerjohn/gen4-wpa/tree/main/docs/research))
-apply here unless this page says otherwise.
+What was learned porting [gen4-wpa](https://github.com/adlerjohn/gen4-wpa)
+(commit `8858243`) to Mario Kart DS. Everything here was checked against the
+USA dump (`AMCE`, rev 0, SHA-1 `691e00d9a5dd80b04f80cc7559503e8b06848785`),
+in the game binaries and, where noted, in the modified melonDS. gen4-wpa's
+[research notes](https://github.com/adlerjohn/gen4-wpa/tree/main/docs/research)
+cover the parts that did not change (firmware Wi-Fi slots, Atheros bring-up,
+WMI, EAPOL framing, emulator setup).
 
-Everything below was checked in source code only. No Mario Kart DS binary has
-been examined yet.
+## Identity
 
-## Carries over unchanged
+| | |
+| --- | --- |
+| ARM9 SDK (module params) | `0x030028A0`: NitroSDK 3.0, relstep 10400 |
+| Wi-Fi libraries (ARM9 strings) | NitroWiFi 1.0 (2005-10-06), DWC 2005-10-07 |
+| ARM7 binary | ROM 0x141600, 0x289A4 bytes, SHA-1 `b3e6fb69546d9d3b3b5cb13c3b0b66f982aba42b`, loads and starts at 0x02380000 |
+| ARM7 autoload | MAIN 0x027E0000 (0xDC), WRAM 0x037F8000 (0xF66C + 0x4044 bss), EXT 0x06000000 (0x19088 + 0x157C bss): the same "ichneumon" layout as the Pokémon games |
+| ROM | 32 MB, used 0x1860B9E, followed by a 0x88-byte **cloneboot signature** |
+| ARM9 | static image BLZ-compressed; four overlays, all compressed: 0 = Nintendo WFC online mode, 1 = menus, 2 = tiny, 3 = DWC's Nintendo WFC Settings utility |
 
-### Memory: the payload window is the same
+## What differs from the Pokémon games, and what the port does about it
 
-nds-bootstrap (commit `754e9dc`) treats Mario Kart DS like the Pokémon
-games in DSi mode:
+### 1. Cloneboot (DS Download Play sends the game itself)
 
-- For DS games (unit code 0) with SDK 2.8 or later, `patchHiHeapPointer`
-  (`retail/bootloaderi/source/arm7/patch_arm9.c`) raises the ARM9 hi heap end
-  to **0x027C0000**. Mario Kart DS (November 2005) is newer than SDK 2.8.
-- Its only Mario Kart DS special case is that it doesn't install its
-  exception handler (`main.arm7.c`, `strncmp(romTid, "AMC", 3)`), because ROM
-  hacks may bring their own. That doesn't affect the payload.
-- `CACHE_ADDRESS_TABLE_LOCATION` is 0x027D8000, so 0x027C0000-0x027D7FFF
-  (96 KB) is still free.
-- Two boot-time staging buffers lie inside that window:
-  `CARDENGINEI_ARM9_CLUT_BUFFERED_LOCATION` (0x027CE800) and
-  `COLOR_LUT_BUFFERED_LOCATION` (0x027D0000). The loader's ARM7 copies them
-  to their final places and clears them before it jumps to the game's ARM7
-  entry (`main.arm7.c`, both launch paths). The loader's ARM9 reads the first
-  one only during its early memory clear (`main.arm9.c`, `ARM9_MEMCLR`
-  state). The payload is copied in later, by the boot stub at the game's
-  ARM7 entry, so the two don't collide. The current payload ends at about
-  0x027C8EDC (36.6 KB including `.bss`) in any case.
+Mario Kart DS's single-card multiplayer sends its own header, ARM9 and ARM7
+to the other consoles, signed by the 0x88-byte block after the used ROM area
+(magic `ac 01 00`, i.e. 0x00016361). Its `MB_ReadSegment` (Thumb, at
+0x02008570 in the ARM9) takes the header from the loader's copy in RAM
+(`HW_ROM_HEADER_BUF`, 0x027FFE00, 0x160 bytes), reads the signature at the
+header's used-size field (0x80) and the ARM7 at the header's ARM7 offset and
+size (0x30, 0x3C). The children check the signature.
 
-### Console-side pieces
+gen4-wpa's layout (header points at a grown ARM7 copy in the ROM tail, used
+size moved to its end) would have sent a modified ARM7 and no signature,
+breaking single-card play in every mode, and would have overwritten the
+signature itself. The port instead:
 
-- The firmware Wi-Fi slots (DS 1-3, DSi 4-6), the Atheros bring-up, WMI, the
-  WPA supplicant and the access point virtualization don't depend on the
-  game. The host tests (`make -C tests run`) pass here unchanged.
-- **DNS passes through.** The virtual DS pages copy bytes 0x00-0xE5 of the
-  source slot, which include the static IP, gateway and both DNS servers
-  (`build_vpage` in `arm7/src/apcfg.c`). Nintendo's WFC servers closed in
-  2014. A DSi connection 4-6 with a custom primary DNS, the usual way to
-  reach a replacement server, keeps that DNS in the game's view.
+- leaves the original ARM7 and the signature where they are, puts the grown
+  ARM7 copy after the signature and a copy of the signature after that; the
+  header's used size points at that copy, so nds-bootstrap (which looks for
+  the signature at 0x80) still treats the game as cloneboot and ROM trimmers
+  keep everything;
+- keeps the header's ARM7 entry point. The copy's first instruction branches
+  to the boot stub, which restores it. A same-SRL soft reset in nds-bootstrap
+  reloads the saved ARM7 and jumps to the header's entry, so the stub runs
+  again and the payload survives resets;
+- has the stub, in every mode, put the original ARM7 offset, size, used size
+  and header CRC back into the RAM header copy (each only if it still holds
+  the patched value). Download play then sends exactly the clean program.
 
-### WCM still uses `WM_StartScanEx`
+`patch/build.py` emulates `MB_ReadSegment` on the clean and on the patched ROM
+(with the stub's restores applied) and refuses to build if the two images
+differ. The emulator tests read the RAM header after boot, in DS and DSi
+mode, and compare it with the clean ROM. A two-console download has not been
+run (the test runner drives one console).
 
-NitroWiFi's WCM (`libraries/wcm/src/system.c`, ntrtwl commit `9b762d8`)
-supports SDK 3.0 RC2 and later (see its `SDK_VERSION_*` conditional) and
-calls `WM_StartScanEx` unconditionally. So the hook point gen4-wpa uses to
-recognise a Nintendo WFC session almost certainly exists in Mario Kart DS's
-WCM too.
+### 2. NitroSDK 3.0 WM
 
-## Must be checked against the dump
+| | Pokémon (SDK 4.x) | Mario Kart DS (SDK 3.0) |
+| --- | --- | --- |
+| WM request table | 46 entries | **44** (`cmp r9, #44` in `WMSP_RequestThread`); ids 0-38 unchanged, entries 21-23 are still one "not supported" stub |
+| `WMStatus` | 4.2 layout | **4 bytes shorter** between `mp_readyBitmap` (0x86) and the DCF fields |
+| `WMSP_GetSystemWork` | inlined | called out of line (`ldr r0, =work; bx lr` at 0x06000680) |
+| WM alarm objects | static variables | inside the system work area (`add r0, rN, #K` before the call) |
+| `WMBssDesc` | WL ≥ 1.71 | same (StartConnect reads `gameInfo` at 0x40) |
+| Request and callback layouts | | same (StartScanEx, StartConnect, Disconnect, SetDCFData, StartDCF, DCF indication) |
 
-Mario Kart DS is built with an SDK roughly two years older than the
-NitroSDK 4.2 headers that gen4-wpa's structure offsets come from. Each item
-below is a place where that could matter.
+`WMStatus` offsets the payload uses, read from the original handlers
+(StartScanEx, StartConnect, Disconnect, StartDCF, SetDCFData, EndDCF,
+SetWEPKey(Ex), Reset and the DCF receive indication):
 
-| # | Item | gen4-wpa assumption | Why it may differ | How to check |
-| --- | --- | --- | --- | --- |
-| 1 | SDK and WL versions | 4.x, WL ≥ 1.71 | 2005 release | SDK version in the ARM9 module params; WL version string in the ARM7 |
-| 2 | WM request table | 46 entries; entries 21-23 (StartKS, EndKS, GetKeySet) are one shared "not supported" stub | Ids 39-45 (SetWEPKeyEx, SetPSMode, test RX, KickMP*) were added to the enum later; older SDKs may still implement key sharing | Read the table size from `WMSP_RequestThread`'s bounds check (`cmp r0, #N`) rather than the 21-23 pattern; confirm ids 0-38 map to the expected handlers |
-| 3 | `WMStatus` offsets (`arm7/src/game.h`) | NitroSDK 4.2 layout | Fields were added over time | Compare with the original `StartConnect`, `StartScanEx`, `Disconnect` and DCF handlers' loads and stores |
-| 4 | `WMBssDesc` | WL ≥ 1.71: `otherElementCount` at 0x3E, `gameInfo` at 0x40 | WL < 1.71: `gameInfo` at 0x3E, no `otherElementCount` | WL version (item 1); the payload writes `gameInfoLength` = 0 either way |
-| 5 | `WMStartScanExReq`, `WMStartConnectReq` layouts | 4.2 | As above | Original handlers' request loads |
-| 6 | **Who calls `WM_StartScanEx`** | Only WCM | Mario Kart DS has multi-card play and DS Download Play. If its own lobby scans with `WM_StartScanEx`, the hook would hijack local scans in DSi mode | Find every ARM9 and overlay caller. If a non-WCM one exists, tell them apart by request contents or patch the WCM call site |
-| 7 | `OS_SetAlarm` ABI | Metrowerks passes the 64-bit tick in r1:r2 | Older compiler | Disassemble a call to it |
-| 8 | Locator signatures | `WM_sp_init` queue counts 2/4/4/32, alarm pairs, `NVRAM_ExecuteProcess` jump table | Older SDK code shapes | Run `patch/locate_arm7.py`; adjust whichever signature fails, keeping gen4-wpa's six dumps passing too |
-| 9 | Free space at the end of the ROM | `patch_rom` writes a full copy of the grown ARM7 (original size plus about 22 KB of stub and payload) into the 0xFF padding after the used area | 32 MB game; the tail may be too short | Header 0x80 vs file size. If short, grow the image and update the capacity byte |
-| 10 | WCM reconnect behaviour | `WM_Reset` then `StartConnect` without a new scan | Older NitroWiFi | End-to-end tests |
-| 11 | Releases | n/a | AMCE (USA/Australia), AMCP (Europe), AMCJ (Japan), AMCK (Korea), and any revisions | SHA-1 of each dump; group the ones with identical ARM7 binaries |
+| Field | 4.x | 3.0 |
+| --- | --- | --- |
+| `state`, `mp_flag`, `dcf_flag`, `ks_flag`, `VSyncFlag` | 0x00, 0x0C, 0x10, 0x14, 0x1C | same |
+| `mp_readyBitmap` | 0x86 | 0x86 |
+| `dcf_destAdr` | 0xA2 | 0x9E |
+| `dcf_recvBufSel`, `dcf_recvBuf`, `dcf_recvBufSize` | 0xAE, 0xB0, 0xB8 | 0xAA, 0xAC, 0xB4 |
+| `curr_tgid`, `linkLevel`, `beaconIndicateFlag`, `wepKeyId` | 0xBA, 0xBC, 0xC2, 0xC4 | 0xB6, 0xB8, 0xBE, 0xC0 |
+| `MacAddress`, `mode` | 0xE0, 0xE6 | 0xDC, 0xE2 |
+| `child_bitmap`, `pInfoBuf`, `aid`, `parentMacAddress` | 0x182, 0x184, 0x188, 0x18A | 0x17E, 0x180, 0x184, 0x186 |
+| `scan_channel`, `wepMode`, `wep_flag`, `wepKey` | 0x190, 0x196, 0x198, 0x19C | 0x18C, 0x192, 0x194, 0x198 |
+| `enableChannel` | 0x1F4 | 0x1F0 |
 
-## Playing online with a server patch
+`mp_parentSize`/`mp_childSize` (0x30/0x32) only feed callback fields that the
+SDK 3.0 `CONNECTED` callback does not have (it carries apiid, errcode, state
+and aid only); writing them is harmless.
 
-Mario Kart DS online play now goes through community servers. They're reached
-either with a custom DNS (this works with DSi connections 4-6, see above) or
-with a ROM patch that changes the ARM9's DWC code. This patch changes only the
-ARM7 binary, the header and the ROM tail, so the two don't overlap. However, a BPS
-patch made against the clean ROM refuses an ARM9-patched ROM, because the
-checksum differs. Planned: let `patch/build.py` also accept a ROM whose
-**ARM7 binary** matches a known one, so it can be run on an already
-server-patched ROM.
+The locator now reads the table size from the request thread, tells the two
+`WMStatus` layouts apart by where `WMSP_StartScanEx` stores `pInfoBuf` and
+reads `enableChannel` (0x180/0x1F0 vs 0x184/0x1F4), skips getter calls when it
+takes "the first call" of a function, and finds the alarm API by the object
+passed to it when the gen4 pattern is absent. The payload selects its
+offsets from `G_WMSTATUS_LAYOUT`.
 
-## End-to-end tests
+### 3. The SPI thread's stack is 512 bytes
 
-The melonDS patch series in `tests/melonds/patches/` is gen4-wpa's,
-unchanged. Mario Kart DS needs its own input scripts: boot to the main menu
-(creating a save on first boot), then Nintendo WFC, Nintendo WFC Settings,
-Connection 1, Test Connection. It also needs a runner that uses them. Both
-need the game running to get timings and touch points.
+The NVRAM hooks run on the game's SPI thread (created at 0x038016F4 with a
+512-byte stack). gen4-wpa's `apcfg_load`, which runs on the first read, kept
+about 2.2 KB of slot buffers on the stack. In Mario Kart DS this overflow
+killed the ARM7 at boot in DSi mode (a white screen). The buffers are now
+static (`apcfg_load` uses 56 bytes of stack). gen4-wpa has the same code; in
+the Pokémon games the overflow evidently lands somewhere harmless, but it is
+an overflow there too.
+
+### 4. Who calls `WM_StartScanEx`
+
+As in the Pokémon games, only Nintendo WFC code does. `WM_StartScanEx`
+(0x021438F0, recognised by `WMi_CheckStateEx(3, IDLE, CLASS1, SCAN)` and
+apiid 38) is called from two Thumb sites in overlay 0 (online mode, which also
+holds WCM's hotspot list `Wayport`/`FREESPOT`/`NINTENDOWFC`) and two in
+overlay 3 (the settings utility). Multi-card play and download play use
+`WM_StartScan` (0x02143A78, apiid 10), called only from the static ARM9. So
+hooking `StartScanEx` still separates Nintendo WFC from local wireless.
+
+### 5. PBKDF2 was slow
+
+Deriving the PMK from the passphrase (when System Settings saved no PMK) took
+about 57 s of emulated time with gen4-wpa's HMAC-SHA1. With the HMAC pad
+states computed once (two SHA-1 compressions per iteration instead of four),
+a straighter SHA-1 round loop and `-O2` for the hash code, the whole
+"Test Connection" with derivation now takes about 16 s, and the derived PMK
+is kept for the session so WCM's retries do not pay again.
+
+## Located symbols (USA)
+
+| Symbol | Address |
+| --- | --- |
+| WM request table | `0x060189A0` (44 entries) |
+| NVRAM_ExecuteProcess | `0x0380405C` |
+| NVRAM_PageErase | `0x03804764` |
+| NVRAM_PageProgram | `0x03804828` |
+| NVRAM_PageWrite | `0x03804954` |
+| NVRAM_ReadDataBytes | `0x03804BBC` |
+| NVRAM call sites READ, FAST_READ, PAGE_WRITE, PAGE_PROGRAM, PAGE_ERASE | `0x03804150`, `0x03804190`, `0x038041D8`, `0x03804220`, `0x03804258` |
+| OS_CancelAlarm | `0x037FA564` |
+| OS_CreateAlarm | `0x037FA814` |
+| OS_CreateThread | `0x037F92D0` |
+| OS_GetTick | `0x037FA278` |
+| OS_InitMessageQueue | `0x037F98E8` |
+| OS_InitMutex | `0x037F9A98` |
+| OS_ReceiveMessage | `0x037F97B4` |
+| OS_SendMessage | `0x037F9854` |
+| OS_SetAlarm (tick in r1:r2, as in the Pokémon builds) | `0x037FA670` |
+| OS_WakeupThreadDirect | `0x037F9054` |
+| WMSP_GetBuffer4Callback2Wm9 | `0x03807424` |
+| WMSP_ReturnResult2Wm9 | `0x038074CC` |
+
+## Running in DSi mode
+
+- nds-bootstrap (commit `754e9dc`) treats Mario Kart DS like the Pokémon
+  games: the ARM9 hi heap end goes to 0x027C0000 (`patchHiHeapPointer`, SDK
+  ≥ 2.8), its cache tables start at 0x027D8000, and its only Mario Kart DS
+  special case skips its exception handler. Two boot-time staging buffers in
+  the window (0x027CE800, 0x027D0000) are consumed and cleared before the
+  game's ARM7 starts. The payload ends at about 0x027C9D24.
+- TWiLight Menu++ (commit `f40a056d`) does not force the game into DS mode.
+  It uses Mario Kart DS as an SDK 3 "donor" ROM for other games on DS/DS Lite
+  flashcarts; point that setting at a clean dump, not the patched one.
+
+## Emulator tests
+
+`tests/melonds/run_wfc_tests.sh` boots the patched ROM with no save. The game
+asks three first-run questions (nickname, show it in races, custom emblem),
+then the scripts go to NINTENDO WFC and either NINTENDO WFC SETTINGS →
+Nintendo Wi-Fi Connection Settings → Connection 1 → Test Connection, or
+NINTENDO WFC MATCH → NEXT → YES (save the configuration and connect). The
+settings utility is an early DWC: its touch points match the Pokémon games'.
+WFC Match cannot log in (Nintendo's servers are gone and the fake network
+does not speak their HTTPS); the test checks that DHCP, DNS and TCP happen
+over the expected radio.

@@ -49,9 +49,14 @@ license.
 ## Reference material (not copied)
 
 - NitroSDK / NitroWiFi / NitroDWC decompilations (ntrtwl): used to understand
-  the WM ARM7 request/callback protocol, structure layouts and how they
-  changed between SDK versions.
+  the WM ARM7 request/callback protocol, structure layouts, how they changed
+  between SDK versions, and how DS Download Play sends the running game
+  (`libraries/mb/src/mb_fileinfo.c`).
 - nds-bootstrap (DS-Homebrew): runtime environment of DS games in DSi mode,
   including its Mario Kart DS special cases.
+- TWiLight Menu++ (DS-Homebrew): which games it runs in DSi mode.
+- The BPS format specification (`bps_spec.md` in
+  [Flips](https://github.com/Alcaro/Flips)): `patch/bps.py` is written from
+  it.
 - melonDS: DSi Atheros emulation details. A modified copy is used for
   testing only; see `tests/melonds/` (GPL-3.0-or-later).

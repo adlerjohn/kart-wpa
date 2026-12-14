@@ -188,10 +188,13 @@ static void build_vpage(uint8_t *out, const uint8_t *src_page,
 
 bool apcfg_load(apcfg_state *st, apcfg_read_fn rd)
 {
-    uint8_t ds[APCFG_NUM_SLOTS][APCFG_PAGE_SIZE];
-    uint8_t twl[APCFG_EXT_SIZE];
-    apcfg_entry found[6];
-    const uint8_t *found_src[6];
+    // Static, not on the stack: on the DS this runs on the game's SPI thread
+    // (from the NVRAM hooks), whose stack is only 512 bytes in Mario Kart DS.
+    // The buffers need about 2.2 KB. Only that thread calls this function.
+    static uint8_t ds[APCFG_NUM_SLOTS][APCFG_PAGE_SIZE];
+    static uint8_t twl[APCFG_EXT_SIZE];
+    static apcfg_entry found[6];
+    static const uint8_t *found_src[6];
     static uint8_t twl_pages[APCFG_NUM_SLOTS][APCFG_PAGE_SIZE];
     int nfound = 0;
     uint16_t ptr;

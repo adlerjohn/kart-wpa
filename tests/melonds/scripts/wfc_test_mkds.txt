@@ -1,0 +1,24 @@
+# Mario Kart DS (USA), power-on boot with no save: main menu -> NINTENDO WFC
+# (first run: confirm nickname, show it in races, no custom emblem; back on the
+# main menu) -> NINTENDO WFC -> NINTENDO WFC SETTINGS -> Nintendo Wi-Fi
+# Connection Settings -> Connection 1 -> Test Connection.
+# The peeks read the loader's ROM header copy (ARM7 offset/entry/load/size,
+# used ROM size, CRCs) for scripts/check_header.py.
+300 peek 0x027FFE30 16
+300 peek 0x027FFE80 4
+300 peek 0x027FFF5C 4
+600 touch 128 116 4
+700 touch 68 143 4
+760 touch 68 143 4
+820 touch 187 143 4
+1000 touch 128 116 4
+1250 touch 170 135 6
+1400 touch 90 95 4
+1500 shot connections
+1550 touch 45 62 4
+1700 shot connection1
+1700 touch 190 36 4
+1800 shot testing
+2150 shot result
+4900 shot final
+4900 stats

@@ -1,0 +1,20 @@
+# Mario Kart DS (USA), power-on boot with no save: main menu -> NINTENDO WFC
+# (first-run prompts as in wfc_test_mkds.txt) -> NINTENDO WFC MATCH -> NEXT
+# -> save the WFC configuration to the card and connect: YES. This is the
+# game's own online code (overlay 0), not the settings utility (overlay 3).
+# Nintendo's servers are gone, so it never logs in; the checker only needs
+# the connection, DHCP, DNS and TCP to happen over the expected radio.
+300 peek 0x027FFE30 16
+300 peek 0x027FFE80 4
+300 peek 0x027FFF5C 4
+600 touch 128 116 4
+700 touch 68 143 4
+760 touch 68 143 4
+820 touch 187 143 4
+1000 touch 128 116 4
+1250 touch 170 39 6
+1380 touch 128 142 4
+1500 touch 68 143 4
+2400 shot connecting
+5900 shot final
+5900 stats

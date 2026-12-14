@@ -27,6 +27,22 @@ static inline uint32_t load_le32(const uint8_t *p)
 // SHA-1
 // ---------------------------------------------------------------------------
 
+// Four loops with a fixed round function instead of a range test per round:
+// PBKDF2 (4096 iterations) spends nearly all its time here on the ARM7.
+#define SHA1_ROUND(f, k)                                              \
+    do                                                                \
+    {                                                                 \
+        uint32_t t_ = rol32(a, 5) + (f) + e + (k) + w[i & 15];        \
+        e = d;                                                        \
+        d = c;                                                        \
+        c = rol32(b, 30);                                             \
+        b = a;                                                        \
+        a = t_;                                                       \
+    } while (0)
+#define SHA1_SCHED()                                                  \
+    (w[i & 15] = rol32(w[(i + 13) & 15] ^ w[(i + 8) & 15] ^            \
+                       w[(i + 2) & 15] ^ w[i & 15], 1))
+
 static void sha1_block(uint32_t h[5], const uint8_t *p)
 {
     uint32_t w[16];
@@ -34,41 +50,29 @@ static void sha1_block(uint32_t h[5], const uint8_t *p)
         w[i] = load_be32(p + 4 * i);
 
     uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    int i = 0;
 
-    for (int i = 0; i < 80; i++)
+    for (; i < 16; i++)
+        SHA1_ROUND((b & c) | (~b & d), 0x5A827999);
+    for (; i < 20; i++)
     {
-        uint32_t f, k;
-        if (i >= 16)
-        {
-            uint32_t t = w[(i + 13) & 15] ^ w[(i + 8) & 15] ^ w[(i + 2) & 15] ^ w[i & 15];
-            w[i & 15] = rol32(t, 1);
-        }
-        if (i < 20)
-        {
-            f = (b & c) | (~b & d);
-            k = 0x5A827999;
-        }
-        else if (i < 40)
-        {
-            f = b ^ c ^ d;
-            k = 0x6ED9EBA1;
-        }
-        else if (i < 60)
-        {
-            f = (b & c) | (b & d) | (c & d);
-            k = 0x8F1BBCDC;
-        }
-        else
-        {
-            f = b ^ c ^ d;
-            k = 0xCA62C1D6;
-        }
-        uint32_t t = rol32(a, 5) + f + e + k + w[i & 15];
-        e = d;
-        d = c;
-        c = rol32(b, 30);
-        b = a;
-        a = t;
+        SHA1_SCHED();
+        SHA1_ROUND((b & c) | (~b & d), 0x5A827999);
+    }
+    for (; i < 40; i++)
+    {
+        SHA1_SCHED();
+        SHA1_ROUND(b ^ c ^ d, 0x6ED9EBA1);
+    }
+    for (; i < 60; i++)
+    {
+        SHA1_SCHED();
+        SHA1_ROUND((b & c) | (b & d) | (c & d), 0x8F1BBCDC);
+    }
+    for (; i < 80; i++)
+    {
+        SHA1_SCHED();
+        SHA1_ROUND(b ^ c ^ d, 0xCA62C1D6);
     }
 
     h[0] += a;
@@ -76,6 +80,17 @@ static void sha1_block(uint32_t h[5], const uint8_t *p)
     h[2] += c;
     h[3] += d;
     h[4] += e;
+}
+
+static void sha1_store(const uint32_t h[5], uint8_t out[SHA1_DIGEST_LEN])
+{
+    for (int i = 0; i < 5; i++)
+    {
+        out[4 * i + 0] = (uint8_t)(h[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(h[i] >> 8);
+        out[4 * i + 3] = (uint8_t)(h[i]);
+    }
 }
 
 void sha1_init(sha1_ctx *c)
@@ -113,22 +128,19 @@ void sha1_update(sha1_ctx *c, const void *data, size_t len)
 void sha1_final(sha1_ctx *c, uint8_t out[SHA1_DIGEST_LEN])
 {
     uint64_t bits = c->len * 8;
-    uint8_t pad = 0x80;
-    sha1_update(c, &pad, 1);
-    pad = 0;
-    while (c->used != 56)
-        sha1_update(c, &pad, 1);
-    uint8_t lenbuf[8];
-    for (int i = 0; i < 8; i++)
-        lenbuf[i] = (uint8_t)(bits >> (56 - 8 * i));
-    sha1_update(c, lenbuf, 8);
-    for (int i = 0; i < 5; i++)
+    c->buf[c->used++] = 0x80;
+    if (c->used > 56)
     {
-        out[4 * i + 0] = (uint8_t)(c->h[i] >> 24);
-        out[4 * i + 1] = (uint8_t)(c->h[i] >> 16);
-        out[4 * i + 2] = (uint8_t)(c->h[i] >> 8);
-        out[4 * i + 3] = (uint8_t)(c->h[i]);
+        memset(c->buf + c->used, 0, 64 - c->used);
+        sha1_block(c->h, c->buf);
+        c->used = 0;
     }
+    memset(c->buf + c->used, 0, 56 - c->used);
+    for (int i = 0; i < 8; i++)
+        c->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_block(c->h, c->buf);
+    c->used = 0;
+    sha1_store(c->h, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +358,42 @@ void pbkdf2_sha1(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
                  size_t salt_len, uint32_t iterations, uint8_t *out,
                  size_t out_len)
 {
+    // HMAC-SHA1 with the key's inner and outer pad blocks compressed once:
+    // every further iteration hashes a 20-byte message after one 64-byte
+    // block, so it is exactly one compression from each saved state, on a
+    // block whose padding never changes. Half the work of plain HMAC.
+    uint8_t k[64], tk[SHA1_DIGEST_LEN];
+    uint32_t ist[5], ost[5], h[5];
+    uint8_t blk[64];
+    sha1_ctx c;
+
+    if (pass_len > 64)
+    {
+        sha1_init(&c);
+        sha1_update(&c, pass, pass_len);
+        sha1_final(&c, tk);
+        pass = tk;
+        pass_len = SHA1_DIGEST_LEN;
+    }
+    memset(k, 0, sizeof(k));
+    memcpy(k, pass, pass_len);
+    for (int i = 0; i < 64; i++)
+        k[i] ^= 0x36;
+    sha1_init(&c);
+    memcpy(ist, c.h, sizeof(ist));
+    sha1_block(ist, k);
+    for (int i = 0; i < 64; i++)
+        k[i] ^= 0x36 ^ 0x5c;
+    memcpy(ost, c.h, sizeof(ost));
+    sha1_block(ost, k);
+    memset(k, 0, sizeof(k));
+
+    // 20-byte message after one block: 0x80, zeros, length 84 * 8 bits.
+    memset(blk, 0, sizeof(blk));
+    blk[SHA1_DIGEST_LEN] = 0x80;
+    blk[62] = (uint8_t)((84 * 8) >> 8);
+    blk[63] = (uint8_t)(84 * 8);
+
     uint32_t block = 1;
     while (out_len > 0)
     {
@@ -361,7 +409,13 @@ void pbkdf2_sha1(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
         memcpy(t, u, sizeof(t));
         for (uint32_t i = 1; i < iterations; i++)
         {
-            hmac_sha1(pass, pass_len, u, sizeof(u), u);
+            memcpy(blk, u, SHA1_DIGEST_LEN);
+            memcpy(h, ist, sizeof(h));
+            sha1_block(h, blk);
+            sha1_store(h, blk);
+            memcpy(h, ost, sizeof(h));
+            sha1_block(h, blk);
+            sha1_store(h, u);
             for (int j = 0; j < SHA1_DIGEST_LEN; j++)
                 t[j] ^= u[j];
         }
@@ -372,6 +426,8 @@ void pbkdf2_sha1(const uint8_t *pass, size_t pass_len, const uint8_t *salt,
         out_len -= n;
         block++;
     }
+    memset(tk, 0, sizeof(tk));
+    memset(blk, 0, sizeof(blk));
 }
 
 void prf_sha1(const uint8_t *key, size_t key_len, const char *label,

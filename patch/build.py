@@ -12,9 +12,7 @@
 #   4. append boot stub + descriptor + payload to a copy of the ARM7 binary,
 #      place it in the unused tail of the ROM and repoint the header
 #   5. write the patched ROM (only if --rom-out is given) and/or a BPS patch
-#
-# The patched ROM is an intermediate: by default it is written to a
-# temporary file that is deleted once the BPS patch has been created.
+#      (patch/bps.py; no external tools)
 
 import argparse
 import hashlib
@@ -23,12 +21,12 @@ import os
 import struct
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
+import bps  # noqa: E402
 import locate_arm7  # noqa: E402
 
 ARM7_LOAD = 0x02380000
@@ -71,11 +69,27 @@ def load_games():
 
 
 def identify(rom):
+    """The games.json entry for this dump. A ROM whose SHA-1 is unknown is
+    accepted if its ARM7 binary is a known one (for example a dump that a
+    replacement-server patcher changed: those patch the ARM9), with a
+    warning, since only the ARM7 is patched and checked."""
+    if len(rom) < 0x200:
+        raise SystemExit('not an NDS ROM (%d bytes)' % len(rom))
     sha1 = hashlib.sha1(rom).hexdigest()
-    for g in load_games():
+    games = load_games()
+    for g in games:
         if g['sha1'] == sha1:
             return g
-    raise SystemExit('unsupported or modified ROM (SHA-1 %s); see patch/games.json' % sha1)
+    a7off, _, _, a7size = struct.unpack_from('<4I', rom, 0x30)
+    a7sha1 = hashlib.sha1(rom[a7off:a7off + a7size]).hexdigest()
+    for g in games:
+        if g.get('arm7_sha1') == a7sha1:
+            print('warning: ROM SHA-1 %s is not the clean %s dump, but its '
+                  'ARM7 is; building for a modified ROM' % (sha1, g['name']),
+                  file=sys.stderr)
+            return g
+    raise SystemExit('unsupported or modified ROM (SHA-1 %s, ARM7 SHA-1 %s); '
+                     'see patch/games.json' % (sha1, a7sha1))
 
 
 def read_syms(path):
@@ -106,7 +120,37 @@ def build_payload(game_id, outdir, hooks):
     return image, syms
 
 
-def make_arm7(orig_arm7, stub, payload, psyms, hooks, payload_addr):
+CLONEBOOT_MAGIC = b'ac\x01\x00'   # 0x00016361: DS Download Play signature
+CLONEBOOT_SIZE = 0x88
+HW_ROM_HEADER_BUF = 0x027FFE00   # the loader's copy of the ROM header
+
+
+def arm_b(site, target):
+    off = target - (site + 8)
+    if off & 3 or not (-0x2000000 <= off < 0x2000000):
+        raise ValueError('B out of range %#x -> %#x' % (site, target))
+    return 0xEA000000 | ((off >> 2) & 0x00FFFFFF)
+
+
+def plan_rom(rom, arm7_size):
+    """Where the grown ARM7 (and, for cloneboot games, a copy of the
+    download-play signature) go in the ROM's 0xFF padding. The original ARM7
+    and signature stay where they are."""
+    used = struct.unpack_from('<I', rom, 0x80)[0]
+    cloneboot = rom[used:used + 4] == CLONEBOOT_MAGIC
+    free = used + (CLONEBOOT_SIZE if cloneboot else 0)
+    off = (free + 0x1FF) & ~0x1FF
+    arm7_end = off + arm7_size
+    end = arm7_end + (CLONEBOOT_SIZE if cloneboot else 0)
+    if end > len(rom):
+        raise ValueError('not enough free space at the end of the ROM')
+    if any(b != 0xFF for b in rom[free:end]):
+        raise ValueError('ROM tail is not free (0xFF)')
+    return {'used': used, 'cloneboot': cloneboot, 'arm7_off': off,
+            'rom_size': arm7_end, 'end': end}
+
+
+def make_arm7(orig_arm7, stub, payload, psyms, hooks, payload_addr, rom):
     if len(payload) % 4:
         payload += b'\0' * (4 - len(payload) % 4)
     if psyms['__image_end'] != payload_addr + len(payload) or \
@@ -120,6 +164,8 @@ def make_arm7(orig_arm7, stub, payload, psyms, hooks, payload_addr):
     table_file = hooks['wm_request_table_file_off']
     orig_req = psyms['g_orig_req']
     for api, fn in sorted(HOOKED_APIS.items()):
+        if api >= hooks['wm_api_count']:
+            raise ValueError('WM API %d not in this SDK' % api)
         patches.append((ARM7_LOAD + table_file + 4 * api, psyms[fn],
                         orig_req + 4 * api))
     for name, fn in NVRAM_HOOKS.items():
@@ -134,37 +180,93 @@ def make_arm7(orig_arm7, stub, payload, psyms, hooks, payload_addr):
     while len(base) % 4:
         base.append(0)
     stub_off = len(base)
-    desc = struct.pack('<5I', ARM7_LOAD, payload_addr, len(payload), bss,
-                       len(patches))
-    for a, v, s in patches:
-        desc += struct.pack('<3I', a, v, s)
+
+    # The header keeps the original entry point; the copy's first
+    # instruction branches to the stub, which puts it back.
+    first = struct.unpack_from('<I', base, 0)[0]
+    branch = arm_b(ARM7_LOAD, ARM7_LOAD + stub_off)
+    struct.pack_into('<I', base, 0, branch)
+    restores = [(ARM7_LOAD, branch, first)]
+
+    # Download play reads the ROM header copy in RAM (MB_ReadSegment): give
+    # it back the original ARM7 location and size, used size and CRC.
+    n_header = 4 if rom[struct.unpack_from('<I', rom, 0x80)[0]:][:4] == CLONEBOOT_MAGIC else 0
+    size = len(base) + len(stub) + 24 + 12 * (len(patches) + 1 + n_header) + len(payload)
+    plan = plan_rom(rom, size)
+    header = new_header(rom, plan, size)
+    if plan['cloneboot']:
+        for field in (0x30, 0x3C, 0x80, 0x15C):
+            restores.append((HW_ROM_HEADER_BUF + field,
+                             struct.unpack_from('<I', header, field)[0],
+                             struct.unpack_from('<I', rom, field)[0]))
+
+    desc = struct.pack('<6I', ARM7_LOAD, payload_addr, len(payload), bss,
+                       len(patches), len(restores))
+    for entry in patches + restores:
+        desc += struct.pack('<3I', *entry)
 
     # The stub's descriptor label is at the end of stub.bin.
     new = bytes(base) + stub + desc + payload
-    entry = ARM7_LOAD + stub_off
-    return new, entry, patches
+    if len(new) != size:
+        raise ValueError('ARM7 layout size mismatch')
+    return new, patches, restores, plan, header
 
 
-def patch_rom(rom, new_arm7, entry):
+def new_header(rom, plan, arm7_size):
+    h = bytearray(rom[0:0x200])
+    struct.pack_into('<I', h, 0x30, plan['arm7_off'])
+    struct.pack_into('<I', h, 0x3C, arm7_size)
+    struct.pack_into('<I', h, 0x80, plan['rom_size'])
+    struct.pack_into('<H', h, 0x15E, crc16_modbus(h[0:0x15E]))
+    return bytes(h)
+
+
+def patch_rom(rom, new_arm7, plan, header):
     rom = bytearray(rom)
-    used = struct.unpack_from('<I', rom, 0x80)[0]
-    off = (used + 0x1FF) & ~0x1FF
-    end = off + len(new_arm7)
-    if end > len(rom):
-        raise ValueError('not enough free space at the end of the ROM')
-    if any(b != 0xFF for b in rom[used:end]):
-        raise ValueError('ROM tail is not free (0xFF)')
-    rom[off:end] = new_arm7
-    struct.pack_into('<4I', rom, 0x30, off, entry, ARM7_LOAD, len(new_arm7))
-    struct.pack_into('<I', rom, 0x80, end)
-    struct.pack_into('<H', rom, 0x15E, crc16_modbus(rom[0:0x15E]))
+    off = plan['arm7_off']
+    rom[off:off + len(new_arm7)] = new_arm7
+    if plan['cloneboot']:
+        used, sig = plan['used'], plan['rom_size']
+        rom[sig:sig + CLONEBOOT_SIZE] = rom[used:used + CLONEBOOT_SIZE]
+    rom[0:0x200] = header
     return bytes(rom)
 
 
-def make_bps(orig_path, new_path, bps_path):
-    flips = os.environ.get('FLIPS', 'flips')
-    subprocess.run([flips, '--create', '--bps-delta', orig_path, new_path,
-                    bps_path], check=True, stdout=subprocess.DEVNULL)
+def download_image(rom, header):
+    """What MB_ReadSegment sends when the game sends itself (cloneboot):
+    the header copy from RAM, the signature at own_size, ARM9 and ARM7 at the
+    header's offsets (NitroSDK libraries/mb/src/mb_fileinfo.c)."""
+    h = bytearray(header[0:0x160])
+    struct.pack_into('<I', h, 0x60, struct.unpack_from('<I', h, 0x60)[0] | 0x00406000)
+    own = struct.unpack_from('<I', h, 0x80)[0]
+    a9o, a9s = struct.unpack_from('<I', h, 0x20)[0], struct.unpack_from('<I', h, 0x2C)[0]
+    a7o, a7s = struct.unpack_from('<I', h, 0x30)[0], struct.unpack_from('<I', h, 0x3C)[0]
+    return (bytes(h) + rom[own:own + CLONEBOOT_SIZE] + rom[a9o:a9o + a9s] +
+            rom[a7o:a7o + a7s])
+
+
+def check_cloneboot(clean, patched, restores):
+    """After the stub's restores, the patched ROM must send exactly what the
+    clean ROM sends."""
+    ram = bytearray(patched[0:0x200])
+    for addr, new, orig in restores:
+        if HW_ROM_HEADER_BUF <= addr < HW_ROM_HEADER_BUF + 0x200:
+            off = addr - HW_ROM_HEADER_BUF
+            if struct.unpack_from('<I', ram, off)[0] != new:
+                raise ValueError('header restore guard does not match at %#x' % off)
+            struct.pack_into('<I', ram, off, orig)
+    if download_image(patched, ram) != download_image(clean, clean[0:0x200]):
+        raise ValueError('download play image differs from the clean ROM')
+
+
+def make_bps(rom, new_rom, plan, orig_arm7_off, orig_arm7_size):
+    """BPS delta patch. The grown ARM7 and the signature copy are given as
+    copies from the original ARM7 and signature, so the patch carries only
+    header fields, the entry branch and the kart-wpa code."""
+    copies = [(plan['arm7_off'] + 4, orig_arm7_off + 4, orig_arm7_size - 4)]
+    if plan['cloneboot']:
+        copies.append((plan['rom_size'], plan['used'], CLONEBOOT_SIZE))
+    return bps.create(rom, new_rom, copies)
 
 
 def main():
@@ -195,24 +297,23 @@ def main():
     with open(os.path.join(outdir, 'stub.bin'), 'rb') as f:
         stub = f.read()
 
-    new_arm7, entry, patches = make_arm7(arm7, stub, payload, psyms, hooks,
-                                         args.payload_addr)
-    new_rom = patch_rom(rom, new_arm7, entry)
+    new_arm7, patches, restores, plan, header = make_arm7(
+        arm7, stub, payload, psyms, hooks, args.payload_addr, rom)
+    new_rom = patch_rom(rom, new_arm7, plan, header)
+    if plan['cloneboot']:
+        check_cloneboot(rom, new_rom, restores)
 
-    print('%s: ARM7 %#x -> %#x bytes, entry %#x, payload %#x bytes, %d patches'
-          % (game['name'], a7size, len(new_arm7), entry, len(payload), len(patches)))
+    print('%s: ARM7 %#x -> %#x bytes at %#x, payload %#x bytes, %d patches, '
+          '%d restores%s' % (game['name'], a7size, len(new_arm7), plan['arm7_off'],
+                             len(payload), len(patches), len(restores),
+                             ', cloneboot image verified' if plan['cloneboot'] else ''))
 
     if args.rom_out:
         with open(args.rom_out, 'wb') as f:
             f.write(new_rom)
     if args.bps_out:
-        if args.rom_out:
-            make_bps(args.rom, args.rom_out, args.bps_out)
-        else:
-            with tempfile.NamedTemporaryFile(suffix='.nds', delete=True) as t:
-                t.write(new_rom)
-                t.flush()
-                make_bps(args.rom, t.name, args.bps_out)
+        with open(args.bps_out, 'wb') as f:
+            f.write(make_bps(rom, new_rom, plan, a7off, a7size))
         print('wrote', args.bps_out)
     return 0
 

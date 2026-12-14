@@ -1,4 +1,8 @@
 {
-  "_comment": "Supported dumps, identified by SHA-1 of the whole ROM. Entries are added once a dump has been located, built and tested end to end; see docs/research/mkds.md.",
-  "games": []
+  "_comment": "Supported dumps (SHA-1 of the untrimmed .nds). 'arm7' groups games that share an identical ARM7 binary (arm7_sha1).",
+  "games": [
+    {"id": "AMCE", "code": "AMCE", "rev": 0, "name": "Mario Kart DS (USA)",
+     "sha1": "691e00d9a5dd80b04f80cc7559503e8b06848785", "arm7": "mkds",
+     "arm7_sha1": "b3e6fb69546d9d3b3b5cb13c3b0b66f982aba42b"}
+  ]
 }

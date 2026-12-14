@@ -824,9 +824,29 @@ int wifi_connect(const wifi_bss *bss, const apcfg_entry *cfg, bool wep_shared)
             have_pmk |= pmk[i] != 0;
         if (!have_pmk)
         {
-            // Not cached by System Settings: derive it (takes a few seconds).
-            pbkdf2_sha1((const u8 *)cfg->pass, strlen(cfg->pass), cfg->ssid,
-                        cfg->ssid_len, 4096, pmk, 32);
+            // Not stored by System Settings: derive it (PBKDF2, 4096
+            // iterations: several seconds on the ARM7) once per session.
+            // WCM retries a failed connection, which must not pay again.
+            static struct
+            {
+                bool valid;
+                u8 ssid_len;
+                u8 ssid[32];
+                char pass[sizeof(cfg->pass)];
+                u8 pmk[32];
+            } cache;
+            if (!(cache.valid && cache.ssid_len == cfg->ssid_len &&
+                  memcmp(cache.ssid, cfg->ssid, cfg->ssid_len) == 0 &&
+                  memcmp(cache.pass, cfg->pass, sizeof(cache.pass)) == 0))
+            {
+                pbkdf2_sha1((const u8 *)cfg->pass, strlen(cfg->pass), cfg->ssid,
+                            cfg->ssid_len, 4096, cache.pmk, 32);
+                cache.ssid_len = cfg->ssid_len;
+                memcpy(cache.ssid, cfg->ssid, cfg->ssid_len);
+                memcpy(cache.pass, cfg->pass, sizeof(cache.pass));
+                cache.valid = true;
+            }
+            memcpy(pmk, cache.pmk, 32);
         }
 
         u8 own[6];

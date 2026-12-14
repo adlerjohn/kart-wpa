@@ -6,7 +6,7 @@
 // the h_* functions below. While the game uses infrastructure mode (WCM/DWC:
 // scan -> connect -> DCF data), those requests are served by the DSi Atheros
 // module (wifi.c) instead of the old NDS wifi hardware. Everything else
-// (local wireless, download play, Mystery Gift over local wireless, ...)
+// (multi-card play, DS Download Play, ...)
 // keeps using the original code.
 //
 // All Atheros access happens on one worker thread; request handlers post a
@@ -724,7 +724,7 @@ ARM_FN void h_set_dcf_data(void *msg)
         .data = (const u8 *)le32(req + 12),
         .len = (u16)le32(req + 16),
     };
-    memcpy(STP(st, 0xA2), a.dst, 6); // dcf_destAdr
+    memcpy(STP(st, WMST_dcf_destAdr), a.dst, 6);
 
     int r = 0;
     if (a.len > 0)

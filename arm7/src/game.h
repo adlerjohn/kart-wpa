@@ -126,35 +126,53 @@ enum
     WM_STATE_DCF_CHILD = 11,
 };
 
-// WMStatus field offsets (NitroSDK 4.2; identical for 4- and 8-byte OSTick
-// alignment). Mario Kart DS is built with an older SDK: these must be checked
-// against the disassembly of its WM handlers (docs/research/mkds.md).
+// WMStatus field offsets. patch/locate_arm7.py tells the two layouts apart
+// from WMSP_StartScanEx (where it stores pInfoBuf) and sets
+// G_WMSTATUS_LAYOUT.
+//
+// 4: NitroSDK 4.x (Gen IV Pokemon, verified by gen4-wpa). Identical for 4-
+//    and 8-byte OSTick alignment.
+// 3: NitroSDK 3.0 (Mario Kart DS). Four bytes shorter between mp_readyBitmap
+//    and dcf_destAdr; every offset below was read from the game's own WM
+//    handlers (StartScanEx, StartConnect, Disconnect, StartDCF, SetDCFData,
+//    EndDCF, SetWEPKey(Ex), Reset and the DCF receive indication), see
+//    docs/research/mkds.md.
+#if G_WMSTATUS_LAYOUT == 4
+#define WMST_SHIFT 0
+#elif G_WMSTATUS_LAYOUT == 3
+#define WMST_SHIFT 4
+#else
+#error "unknown WMStatus layout"
+#endif
+
 #define WMST_state              0x000 // u16
+#define WMST_mp_flag            0x00C // BOOL
 #define WMST_dcf_flag           0x010 // BOOL
-#define WMST_ks_flag            0x014
-#define WMST_mp_flag            0x00C
-#define WMST_VSyncFlag          0x01C
+#define WMST_ks_flag            0x014 // BOOL
+#define WMST_VSyncFlag          0x01C // BOOL
 #define WMST_mp_parentSize      0x030 // u16
 #define WMST_mp_childSize       0x032 // u16
 #define WMST_mp_readyBitmap     0x086 // u16
-#define WMST_dcf_recvBufSel     0x0AE // u16
-#define WMST_dcf_recvBuf        0x0B0 // WMDcfRecvBuf *[2]
-#define WMST_dcf_recvBufSize    0x0B8 // u16
-#define WMST_curr_tgid          0x0BA // u16
-#define WMST_linkLevel          0x0BC // u16
-#define WMST_beaconIndicateFlag 0x0C2 // u16
-#define WMST_MacAddress         0x0E0 // u8[6]
-#define WMST_mode               0x0E6 // u16
-#define WMST_child_bitmap       0x182 // u16
-#define WMST_pInfoBuf           0x184 // WMBssDesc *
-#define WMST_aid                0x188 // u16
-#define WMST_parentMacAddress   0x18A // u8[6]
-#define WMST_scan_channel       0x190 // u16
-#define WMST_wepMode            0x196 // u16
-#define WMST_wep_flag           0x198 // BOOL
-#define WMST_wepKey             0x19C // u8[80]
-#define WMST_wepKeyId           0x0C4 // u16
-#define WMST_enableChannel      0x1F4 // u16
+// Fields after here move down by WMST_SHIFT in layout 3.
+#define WMST_dcf_destAdr        (0x0A2 - WMST_SHIFT) // u8[6]
+#define WMST_dcf_recvBufSel     (0x0AE - WMST_SHIFT) // u16
+#define WMST_dcf_recvBuf        (0x0B0 - WMST_SHIFT) // WMDcfRecvBuf *[2]
+#define WMST_dcf_recvBufSize    (0x0B8 - WMST_SHIFT) // u16
+#define WMST_curr_tgid          (0x0BA - WMST_SHIFT) // u16
+#define WMST_linkLevel          (0x0BC - WMST_SHIFT) // u16
+#define WMST_beaconIndicateFlag (0x0C2 - WMST_SHIFT) // u16
+#define WMST_wepKeyId           (0x0C4 - WMST_SHIFT) // u16
+#define WMST_MacAddress         (0x0E0 - WMST_SHIFT) // u8[6]
+#define WMST_mode               (0x0E6 - WMST_SHIFT) // u16
+#define WMST_child_bitmap       (0x182 - WMST_SHIFT) // u16
+#define WMST_pInfoBuf           (0x184 - WMST_SHIFT) // WMBssDesc *
+#define WMST_aid                (0x188 - WMST_SHIFT) // u16
+#define WMST_parentMacAddress   (0x18A - WMST_SHIFT) // u8[6]
+#define WMST_scan_channel       (0x190 - WMST_SHIFT) // u16
+#define WMST_wepMode            (0x196 - WMST_SHIFT) // u16
+#define WMST_wep_flag           (0x198 - WMST_SHIFT) // BOOL
+#define WMST_wepKey             (0x19C - WMST_SHIFT) // u8[80]
+#define WMST_enableChannel      (0x1F4 - WMST_SHIFT) // u16
 
 #define ST16(st, off) (*(vu16 *)((u8 *)(st) + (off)))
 #define ST32(st, off) (*(vu32 *)((u8 *)(st) + (off)))

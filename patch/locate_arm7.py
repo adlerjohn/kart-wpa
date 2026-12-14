@@ -19,7 +19,15 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from arm7dis import Image  # noqa: E402
 
-WM_API_COUNT = 46
+# The request table has 44 entries in NitroSDK 3.0 (Mario Kart DS) and 46 in
+# 4.x (Gen IV Pokemon); the real count is read from WMSP_RequestThread's
+# bounds check. Everything the payload hooks has an id below 39.
+WM_API_MIN = 40
+WM_APIID_START_SCAN_EX = 38
+
+# WMStatus layouts, told apart by where WMSP_StartScanEx stores pInfoBuf and
+# reads enableChannel. 3: NitroSDK 3.0 (Mario Kart DS); 4: NitroSDK 4.x.
+WMSTATUS_LAYOUTS = {3: (0x180, 0x1F0), 4: (0x184, 0x1F4)}
 
 
 class LocateError(Exception):
@@ -35,14 +43,51 @@ def find_request_table(img):
     ext = img.by_name['EXT']
     base, size = ext.dest, len(ext.data)
     hits = []
-    for off in range(0, size - WM_API_COUNT * 4, 4):
-        w = struct.unpack_from('<%dI' % WM_API_COUNT, ext.data, off)
+    for off in range(0, size - WM_API_MIN * 4, 4):
+        w = struct.unpack_from('<%dI' % WM_API_MIN, ext.data, off)
         if (all(base <= x < base + size for x in w) and
-                w[21] == w[22] == w[23] and len(set(w)) >= 40):
+                w[21] == w[22] == w[23] and len(set(w)) >= WM_API_MIN - 4):
             hits.append(base + off)
     if len(hits) != 1:
         raise LocateError('WM request table: %d candidates' % len(hits))
     return hits[0]
+
+
+def request_count(img, req_thread):
+    """WMSP_RequestThread: 'cmp rN, #COUNT; bcs <reject>' before the table
+    call."""
+    blk = img.block_of(req_thread)
+    body = [x for x in blk.insns if req_thread <= x[0] < req_thread + 0x100]
+    for i, (a, w, mn, ops) in enumerate(body[:-1]):
+        m = re.match(r'r\d+, #(\d+)', ops)
+        if mn == 'cmp' and m and body[i + 1][2] in ('bcs', 'bhs'):
+            n = int(m.group(1))
+            if WM_API_MIN <= n <= 64:
+                return n
+    raise LocateError('WM request count not found')
+
+
+def wmstatus_layout(img, scan_ex):
+    """Which WMStatus layout WMSP_StartScanEx uses: it stores args->scanBuf
+    to status->pInfoBuf ('str rX, [rS, #off]') and reads
+    status->enableChannel ('add rT, rS, #256; ldrh rU, [rT, #off - 256]')."""
+    blk = img.block_of(scan_ex)
+    body = [(a, w, mn, re.sub(r'\s*@.*', '', ops)) for a, w, mn, ops in blk.insns
+            if scan_ex <= a < scan_ex + 0x200]
+    word_stores = set()
+    halfword_loads = set()
+    for a, w, mn, ops in body:
+        m = re.match(r'r\d+, \[r\d+, #(\d+)\]$', ops)
+        if m and mn == 'str':
+            word_stores.add(int(m.group(1)))
+        if m and mn == 'ldrh':
+            halfword_loads.add(int(m.group(1)) + 0x100)
+    found = [k for k, (pinfo, chan) in WMSTATUS_LAYOUTS.items()
+             if pinfo in word_stores and chan in halfword_loads]
+    if len(found) != 1:
+        raise LocateError('unknown WMStatus layout (StartScanEx stores %s)'
+                          % sorted(hex(x) for x in word_stores))
+    return found[0]
 
 
 def function_calls(img, start, limit=0x2000):
@@ -64,6 +109,20 @@ def function_calls(img, start, limit=0x2000):
     if not started:
         raise LocateError('no code at %#x' % start)
     return out
+
+
+def is_getter(img, addr):
+    """'ldr r0, [pc, #imm]; bx lr': an accessor such as WMSP_GetSystemWork,
+    which older SDKs (Mario Kart DS) call out of line."""
+    w0, w1 = img.word(addr), img.word(addr + 4)
+    return (w0 is not None and (w0 & 0xFFFFF000) == 0xE59F0000 and
+            w1 == 0xE12FFF1E)
+
+
+def real_calls(img, start, limit=0x2000):
+    """function_calls() without calls to getters."""
+    return [(a, t) for a, t in function_calls(img, start, limit)
+            if not is_getter(img, t)]
 
 
 def preceding_insns(img, addr, n):
@@ -159,7 +218,75 @@ def find_alarm_api(img):
                             set_alarm[ct] = set_alarm.get(ct, 0) + 1
         if set_alarm:
             return create, cancel, max(set_alarm, key=set_alarm.get)
-    raise LocateError('alarm API not found')
+    return find_alarm_api_by_object(img)
+
+
+def _is_create_alarm(img, t):
+    """OS_CreateAlarm: a short leaf that stores zero to alarm->handler."""
+    b = img.block_of(t)
+    if not b:
+        return False
+    body = [x for x in b.insns if t <= x[0] < t + 0x20]
+    zero = None
+    for a, w, mn, ops in body:
+        ops = re.sub(r'\s*@.*', '', ops)
+        if mn == 'bl' or (w & 0xFFFF4000) == 0xE92D4000:
+            return False
+        m = re.match(r'(r\d+), #0$', ops)
+        if mn == 'mov' and m:
+            zero = m.group(1)
+        if mn == 'str' and zero and ops == '%s, [r0]' % zero:
+            return True
+        if mn == 'bx':
+            return False
+    return False
+
+
+def find_alarm_api_by_object(img):
+    """Older SDKs (Mario Kart DS, SDK 3.0) keep WM's alarm inside a work
+    structure: 'add r0, rN, #K; bl OS_xxxAlarm'. Group WM call sites by the
+    expression that sets r0 (a literal or a base+offset) and, for an object
+    passed to OS_CreateAlarm, tell OS_SetAlarm (called with a handler in r3)
+    from OS_CancelAlarm."""
+    ext = img.by_name['EXT']
+    ins = ext.insns
+    groups = {}
+    for i, insn in enumerate(ins):
+        if insn[2] != 'bl':
+            continue
+        key = None
+        r3 = False
+        for a, w, mn, ops in reversed(ins[max(0, i - 4):i]):
+            ops = re.sub(r'\s*@.*', '', ops)
+            if ops.startswith('r3,'):
+                r3 = True
+            if key is None and ops.startswith('r0,'):
+                m = re.match(r'r0, \[pc, #(\d+)\]$', ops)
+                if mn == 'ldr' and m:
+                    key = ('lit', img.word(a + 8 + int(m.group(1))))
+                m = re.match(r'r0, r\d+, #(\d+)$', ops)
+                if mn == 'add' and m:
+                    key = ('off', int(m.group(1)))
+                if key is None:
+                    key = False
+        if not key:
+            continue
+        g = groups.setdefault(key, {})
+        t = bl_target(img, insn)
+        g.setdefault(t, set()).add(r3)
+    found = set()
+    for key, targets in groups.items():
+        creates = [t for t in targets if _is_create_alarm(img, t)]
+        if len(creates) != 1:
+            continue
+        rest = [t for t in targets if t != creates[0]]
+        sets = [t for t in rest if all(targets[t])]
+        cancels = [t for t in rest if not any(targets[t])]
+        if len(sets) == 1 and len(cancels) == 1:
+            found.add((creates[0], cancels[0], sets[0]))
+    if len(found) != 1:
+        raise LocateError('alarm API not found (%d candidates)' % len(found))
+    return found.pop()
 
 
 def find_nvram(img):
@@ -255,7 +382,6 @@ def locate(arm7):
 
     table = find_request_table(img)
     res['wm_request_table'] = table
-    entries = [img.word(table + 4 * i) for i in range(WM_API_COUNT)]
 
     sp_init, init_mq = find_wm_sp_init(img)
     calls = function_calls(img, sp_init)
@@ -283,17 +409,25 @@ def locate(arm7):
                     pxi_cb = img.word(x[0] + 8 + int(m.group(1)))
     if not pxi_cb:
         raise LocateError('WmspPxiCallback not found')
-    syms['OS_SendMessage'] = function_calls(img, pxi_cb)[0][1]
+    syms['OS_SendMessage'] = real_calls(img, pxi_cb)[0][1]
 
     # WMSP_RequestThread: loads the request table; first call receives
     req_thread = None
     for lit in img.literal_refs(table):
         for u in img.ldr_users(lit):
             req_thread = img.function_start(u)
-    syms['OS_ReceiveMessage'] = function_calls(img, req_thread)[0][1]
+    syms['OS_ReceiveMessage'] = real_calls(img, req_thread)[0][1]
+
+    count = request_count(img, req_thread)
+    entries = [img.word(table + 4 * i) for i in range(count)]
+    ext = img.by_name['EXT']
+    if not all(ext.contains(e) for e in entries):
+        raise LocateError('WM request table entry outside EXT')
+    res['wm_api_count'] = count
+    res['wmstatus_layout'] = wmstatus_layout(img, entries[WM_APIID_START_SCAN_EX])
 
     # WMSP_Disable: GetBuffer4Callback2Wm9, ReturnResult2Wm9, ...
-    dis = function_calls(img, entries[4])
+    dis = real_calls(img, entries[4])
     syms['WMSP_GetBuffer4Callback2Wm9'] = dis[0][1]
     syms['WMSP_ReturnResult2Wm9'] = dis[1][1]
 
@@ -329,6 +463,7 @@ def write_outputs(res, outdir):
         f.write('#ifndef KARTWPA_GAME_SYMS_H\n#define KARTWPA_GAME_SYMS_H\n')
         for k in sorted(res['syms']):
             f.write('#define G_%-30s 0x%08X\n' % (k, res['syms'][k]))
+        f.write('#define G_WMSTATUS_LAYOUT %d\n' % res['wmstatus_layout'])
         f.write('#endif\n')
 
 
@@ -345,7 +480,9 @@ def main():
     write_outputs(res, sys.argv[2])
     for k in sorted(res['syms']):
         print('%-30s %#010x' % (k, res['syms'][k]))
-    print('%-30s %#010x' % ('wm_request_table', res['wm_request_table']))
+    print('%-30s %#010x (%d entries)' % ('wm_request_table', res['wm_request_table'],
+                                         res['wm_api_count']))
+    print('%-30s %d' % ('wmstatus_layout', res['wmstatus_layout']))
     for n, s in res['nvram_sites'].items():
         print('nvram %-24s site %#010x -> %#010x' % (n, s['site'], s['target']))
     return 0
