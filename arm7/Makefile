@@ -44,6 +44,10 @@ $(OUT)/obj/%.o: src/%.c $(SYMS) $(wildcard src/*.h src/crypto/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# apcfg_load runs on the game's SPI thread (512-byte stack, from the NVRAM
+# hooks): keep large buffers out of its frames.
+$(OUT)/obj/apcfg.o: CFLAGS += -Wstack-usage=256
+
 # PBKDF2 runs entirely in SHA-1: optimise the hash code for speed.
 $(OUT)/obj/crypto/sha1_md5.o: CFLAGS := $(subst -Os,-O2,$(CFLAGS))
 
