@@ -5,12 +5,13 @@
 // module.
 //
 // melonDS completes every SDIO command at once and never reports the
-// controller as busy, so it cannot show what a console does when a transfer
-// ends differently or not at all. This simulation can: each case below makes
-// the controller or the card misbehave in one way and checks that the driver
-// either copes or gives up quickly, and that it never keeps interrupts masked
-// for long (which stops the game's sound and, under nds-bootstrap, its file
-// loading).
+// controller as busy. A healthy console need not behave like that, and the
+// emulator cannot show what the driver then does. This simulation can: each
+// case below makes the controller or the card differ from melonDS in one way
+// (some plausible on a console, some plain stress tests). It checks that the
+// driver either copes or gives up quickly, and that it never keeps interrupts
+// masked for long (which stops the game's sound and, under nds-bootstrap, its
+// file loading).
 //
 // Time is counted in microseconds: one per register access, plus sleeps. The
 // ARM7, running from main RAM, needs more than that per access.
@@ -34,7 +35,7 @@ static int failures;
         }                                                             \
     } while (0)
 
-// --- what goes wrong -------------------------------------------------------
+// --- what differs from melonDS -------------------------------------------------------
 
 static struct
 {

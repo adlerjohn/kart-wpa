@@ -88,13 +88,16 @@ games; the payload uses about 40 KB of it.
 ## Atheros driver on real hardware
 
 melonDS completes every SDIO command at once, never reports the controller as
-busy and always raises "data end". A console need not, and the first version
-of the driver froze there ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4):
-the loading animation keeps moving, the sound hangs). It waited up to several
-seconds for each command, repeated failing ones thousands of times, and did
-all of that with ARM7 interrupts masked. melonDS shows the same freeze once such
-faults are added to its SDIO controller. Which command misbehaved on the
-console is not known. The driver now follows these rules:
+busy and always raises "data end". A perfectly healthy console need not. The
+first version of the driver relied on that behaviour: otherwise it waited up to
+several seconds for each command, repeated failing ones thousands of times, and
+did all of that with ARM7 interrupts masked.
+
+This is the likely cause of the freeze reported on consoles ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4):
+the loading animation keeps moving, the sound hangs). melonDS shows the same
+freeze once its SDIO controller is changed to behave less ideally. What exactly
+a console does differently has not been measured. The driver now follows these
+rules:
 
 - **Interrupts stay enabled.** The game's sound thread and PXI handlers and
   nds-bootstrap's card engine need them. They are masked only around registers
@@ -118,8 +121,10 @@ console is not known. The driver now follows these rules:
   library has wait loops without a timeout.
 
 `tests/test_sdio.c` runs the driver against a simulated controller and module
-that break these assumptions one at a time, including a controller that hangs
-at each command of the start sequence in turn.
+that differ from melonDS in one way at a time. Some cases are plausible on a
+healthy console (no "data end", a lingering "busy", short CMD53 reads that do
+not complete); others are stress tests, such as a controller that hangs at each
+command of the start sequence in turn.
 
 ### Diagnosing a failure on a console
 
@@ -165,7 +170,7 @@ carries only the kart-wpa code and header fields.
 | --- | --- |
 | Crypto primitives | Known-answer tests (FIPS, RFC 2202, IEEE 802.11i, RFC 3394, RFC 6229), plus SHA-1 padding boundaries and PBKDF2 key lengths 63, 64 and 100 against Python's `hashlib` |
 | EAPOL supplicant | Simulated authenticator: 5 cipher/protocol combinations, forged/replayed frames, rekey |
-| Atheros driver, faulty hardware | Simulated SDIO controller and module (`tests/test_sdio.c`): missing "data end", controller stuck busy, hanging commands, no card, no firmware. Checks that the driver copes or gives up, and how long interrupts are masked |
+| Atheros driver, hardware unlike melonDS | Simulated SDIO controller and module (`tests/test_sdio.c`): missing "data end", controller stuck busy, hanging commands, no card, no firmware. Checks that the driver copes or gives up, and how long interrupts are masked |
 | AP virtualization | Simulated 128 KB DSi flash, including DWC-style read-modify-write/verify |
 | ARM7 payload | Builds with `-Werror` for the USA dump; `apcfg.c` also with `-Wstack-usage=256` (SPI thread stack) |
 | ARM7 structures | Every `WMStatus` offset, request and callback layout the payload uses, read from the game's own handlers |
@@ -173,7 +178,7 @@ carries only the kart-wpa code and header fields.
 | End to end (emulator) | Modified melonDS, USA dump: Test Connection succeeds against an open AP, a WPA2-PSK AP (PMK stored, and passphrase only) and an open DS connection 1; a wrong passphrase fails with error 51300 and sends no data; Nintendo WFC Match (the game's online code) reaches DHCP/DNS/TCP through a WPA2-PSK AP; DS mode uses the original NTR wireless code for both |
 | BPS patch | `patch/check_bps.py`: reproduces the tested ROM; no literal 32-byte window of the patch occurs in the clean ROM |
 | Real hardware | Not confirmed yet. The first version froze ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4)); the reworked driver has not been run on a console |
-| Game with faulty Wi-Fi hardware (emulator) | melonDS with faults added to its SDIO controller (local change, not in `tests/melonds/`), running Test Connection. 4-byte CMD53 never completing, missing "data end" and lingering "busy": connects. Controller hanging from the first or 60th command: falls back to the DS wireless code. The ARM7 never went more than 4 ms without an interrupt; with the first version of the driver it went 8 seconds and more, with the screen still moving |
+| Game with an SDIO controller that behaves less ideally (emulator) | melonDS with its SDIO controller changed (local change, not in `tests/melonds/`), running Test Connection. 4-byte CMD53 never completing, missing "data end" and lingering "busy": connects. Controller hanging from the first or 60th command: falls back to the DS wireless code. The ARM7 never went more than 4 ms without an interrupt; with the first version of the driver it went 8 seconds and more, with the screen still moving |
 
 The emulator boots the game directly in DSi mode with nds-bootstrap's memory
 layout rather than running nds-bootstrap itself, and its access point checks
