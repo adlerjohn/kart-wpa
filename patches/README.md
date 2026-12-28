@@ -7,7 +7,7 @@ refused.
 
 | Game | Patch | Clean ROM SHA-1 | Patched ROM SHA-1 |
 | --- | --- | --- | --- |
-| Mario Kart DS (USA) | `AMCE.bps` | `691e00d9a5dd80b04f80cc7559503e8b06848785` | `c045d16f3655896667bdd3aa2b42854ff7c3ad53` |
+| Mario Kart DS (USA) | `AMCE.bps` | `691e00d9a5dd80b04f80cc7559503e8b06848785` | `655f526ae1abe43b8d8e3bcf9966cb29f8c80ba0` |
 
 These are delta patches: game content is expressed as copies from your ROM,
 and the bytes they carry are the kart-wpa ARM7 code and header fields.

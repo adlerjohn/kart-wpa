@@ -92,7 +92,8 @@ busy and always raises "data end". A console need not, and the first version
 of the driver froze there ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4):
 the loading animation keeps moving, the sound hangs). It waited up to several
 seconds for each command, repeated failing ones thousands of times, and did
-all of that with ARM7 interrupts masked. Which command misbehaved on the
+all of that with ARM7 interrupts masked. melonDS shows the same freeze once such
+faults are added to its SDIO controller. Which command misbehaved on the
 console is not known. The driver now follows these rules:
 
 - **Interrupts stay enabled.** The game's sound thread and PXI handlers and
@@ -172,7 +173,7 @@ carries only the kart-wpa code and header fields.
 | End to end (emulator) | Modified melonDS, USA dump: Test Connection succeeds against an open AP, a WPA2-PSK AP (PMK stored, and passphrase only) and an open DS connection 1; a wrong passphrase fails with error 51300 and sends no data; Nintendo WFC Match (the game's online code) reaches DHCP/DNS/TCP through a WPA2-PSK AP; DS mode uses the original NTR wireless code for both |
 | BPS patch | `patch/check_bps.py`: reproduces the tested ROM; no literal 32-byte window of the patch occurs in the clean ROM |
 | Real hardware | Not confirmed yet. The first version froze ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4)); the reworked driver has not been run on a console |
-| End to end after the driver rework | The emulator tests above have to be repeated with the game; so far only the driver itself (start, WPA2-PSK connection, data) was run in the emulator, from a test program |
+| Game with faulty Wi-Fi hardware (emulator) | melonDS with faults added to its SDIO controller (local change, not in `tests/melonds/`), running Test Connection. 4-byte CMD53 never completing, missing "data end" and lingering "busy": connects. Controller hanging from the first or 60th command: falls back to the DS wireless code. The ARM7 never went more than 4 ms without an interrupt; with the first version of the driver it went 8 seconds and more, with the screen still moving |
 
 The emulator boots the game directly in DSi mode with nds-bootstrap's memory
 layout rather than running nds-bootstrap itself, and its access point checks
