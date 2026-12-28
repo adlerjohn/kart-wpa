@@ -16,9 +16,46 @@
 #define MBOXPKT_NOACK  0
 #define MBOXPKT_REQACK 1
 
-// Power the module up in DSi (Atheros) mode, initialise SDIO, restart the
-// already-loaded firmware and run the HTC handshake. Returns 0 on success.
+// Driver status for debugging on a console. It sits at the very start of the
+// payload (0x027C0000), where nds-bootstrap's in-game RAM viewer can show it;
+// see "Diagnosing a failure on a console" in docs/DESIGN.md.
+enum
+{
+    ATH_STAGE_NONE = 0,   // DSi Wi-Fi not used yet
+    ATH_STAGE_SDIO,       // bringing up the SDIO card
+    ATH_STAGE_BOOTLOADER, // talking to the module's boot loader
+    ATH_STAGE_FIRMWARE,   // waiting for the restarted firmware
+    ATH_STAGE_HANDSHAKE,  // HTC/WMI handshake
+    ATH_STAGE_READY,      // up; scans and connections can run
+};
+
+typedef struct
+{
+    char magic[4];   // +00 "KWPA"
+    u8 version;      // +04 layout version, 1
+    u8 stage;        // +05 ATH_STAGE_* reached by the last start
+    s8 result;       // +06 0, or the error that ended the last start
+    u8 starts;       // +07 number of starts
+    u32 chip_id;     // +08
+    u32 fw_state;    // +0C 1 if the firmware was running before the restart
+    u32 errors;      // +10 failed SDIO commands
+    u32 timeouts;    // +14 ... of which the controller never finished
+    u16 err_cmd;     // +18 last failed command: TMIO command word,
+    u16 err_stat0;   // +1A SDIO_IRQ_STAT0 and
+    u16 err_stat1;   // +1C SDIO_IRQ_STAT1 at its end,
+    u16 pad;
+    u32 err_arg;     // +20 and its argument
+} ath_diag_t;
+
+extern ath_diag_t ath_diag;
+
+// Power the module up in DSi (Atheros) mode, initialise SDIO and restart the
+// already-loaded firmware. The HTC handshake then runs from ath_poll().
+// Returns 0 on success.
 int ath_init(void);
+
+// True once the card has stopped answering (until the next ath_init()).
+bool ath_failed(void);
 
 // Stop receiving and switch the radio path back to the old NDS wifi.
 void ath_shutdown(void);

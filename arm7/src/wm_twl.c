@@ -16,7 +16,6 @@
 #include <string.h>
 
 #include "apcfg.h"
-#include "ath.h"
 #include "eapol.h"
 #include "game.h"
 #include "wifi.h"
@@ -228,7 +227,7 @@ static void worker_main(void *arg)
 
         if (wifi_state() != WIFI_STATE_OFF)
         {
-            ath_poll();
+            wifi_poll();
             if (wm_status && wifi_state() == WIFI_STATE_CONNECTED)
                 ST16(wm_status, WMST_linkLevel) = link_level(wifi_link_snr());
             arm_tick(4);
@@ -271,20 +270,28 @@ void wm_twl_on_rx(const u8 *dst, const u8 *src, const u8 *payload, u16 len,
                   u8 rssi)
 {
     u8 *st = wm_status;
-    if (!st || !ST32(st, WMST_dcf_flag) || ST16(st, WMST_state) != WM_STATE_DCF_CHILD)
+    if (!st || len > WM_DCF_MAX_SIZE)
         return;
-    if (memcmp(src, STP(st, WMST_MacAddress), 6) == 0)
+
+    // The request thread may end the DCF session at any time, and the ARM9
+    // then takes its buffers back: check and copy in one go.
+    u32 ime = irq_disable();
+    if (!ST32(st, WMST_dcf_flag) || ST16(st, WMST_state) != WM_STATE_DCF_CHILD ||
+        memcmp(src, STP(st, WMST_MacAddress), 6) == 0 ||
+        (u32)DCF_data + len > ST16(st, WMST_dcf_recvBufSize))
+    {
+        irq_restore(ime);
         return;
-    if (len > WM_DCF_MAX_SIZE)
-        return;
-    if ((u32)DCF_data + len > ST16(st, WMST_dcf_recvBufSize))
-        return;
+    }
 
     u16 sel = ST16(st, WMST_dcf_recvBufSel) ^ 1;
     ST16(st, WMST_dcf_recvBufSel) = sel;
     u8 *buf = (u8 *)ST32(st, WMST_dcf_recvBuf + 4 * sel);
     if (!buf)
+    {
+        irq_restore(ime);
         return;
+    }
 
     memset(buf, 0, DCF_data);
     put_le16(buf + DCF_length, len);
@@ -294,7 +301,11 @@ void wm_twl_on_rx(const u8 *dst, const u8 *src, const u8 *payload, u16 len,
     memcpy(buf + DCF_data, payload, len);
 
     ST16(st, WMST_linkLevel) = link_level(rssi);
+    irq_restore(ime);
 
+    // Never with interrupts masked: this waits for the ARM9 to release the
+    // callback buffer, and the ARM9 may itself be waiting for an ARM7
+    // interrupt handler.
     u8 *cb = cb_begin(WM_APIID_START_DCF, WM_ERRCODE_SUCCESS);
     put_le16(cb + 4, WM_STATECODE_DCF_IND);
     put_le32(cb + 8, (u32)buf);

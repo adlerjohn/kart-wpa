@@ -26,7 +26,8 @@
 
 #define SDIO_STATUS_RESP    1
 #define SDIO_STATUS_DATAEND 2
-#define SDIO_STATUS_ERROR   4
+#define SDIO_STATUS_ERROR   4   // reported by the controller, or a timeout
+#define SDIO_STATUS_TIMEOUT 8   // the controller never finished
 
 typedef struct
 {
@@ -36,6 +37,8 @@ typedef struct
     u16 clk_div;    // SDIO_CLK_CNT divider bits
     u32 resp;
     u32 status;
+    u16 stat0;      // SDIO_IRQ_STAT0/1 at the end of the last command
+    u16 stat1;
 } sdio_ctx;
 
 void sdio_controller_init(void);

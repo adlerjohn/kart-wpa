@@ -43,6 +43,8 @@ ARM9: DWC reads AP slots --PXI--> ARM7 SPI thread: NVRAM_ExecuteProcess
 - **Atheros driver** (`sdio.c`, `ath.c`, `wifi.c`), derived from BlocksDS
   DSWiFi, and a **WPA supplicant** (`eapol.c`, `crypto/`) for WPA/WPA2-PSK
   with TKIP or CCMP.
+  See [below](#atheros-driver-on-real-hardware) for what it must not assume
+  about the hardware.
 - **Access point virtualization** (`apcfg.c`): in DSi mode, DWC's reads of
   slots 1-3 return the configured DSi slots 4-6 first (WPA entries shown as
   open), then configured DS slots; writes only ever reach the WFC user-ID
@@ -83,6 +85,62 @@ again.
 0x027C0000-0x027D7FFF is free in nds-bootstrap's DSi-mode layout for DS
 games; the payload uses about 40 KB of it.
 
+## Atheros driver on real hardware
+
+melonDS completes every SDIO command at once, never reports the controller as
+busy and always raises "data end". A console need not, and the first version
+of the driver froze there ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4):
+the loading animation keeps moving, the sound hangs). It waited up to several
+seconds for each command, repeated failing ones thousands of times, and did
+all of that with ARM7 interrupts masked. Which command misbehaved on the
+console is not known. The driver now follows these rules:
+
+- **Interrupts stay enabled.** The game's sound thread and PXI handlers and
+  nds-bootstrap's card engine need them. They are masked only around registers
+  shared with other code (SCFG, GPIO, RTC, I2C) and for the two writes that
+  disable and re-enable the card function. Only the worker thread touches the
+  SDIO controller, so it needs no other lock.
+- **Callbacks to the ARM9 are never made with interrupts masked.**
+  `WMSP_GetBuffer4Callback2Wm9` waits until the ARM9 has released the buffer.
+  If the ARM9 is itself waiting for an ARM7 interrupt handler, both stop.
+- **Registers are read byte by byte** (CMD52), as DSWiFi does, not with 4-byte
+  CMD53 transfers.
+- **Block transfers** write `SDIO_STOP` first, and once all data has moved they
+  wait only briefly for a missing "data end" or a lingering "busy".
+- **Every wait is bounded** (about 0.1 s per command), a stuck controller is
+  reset, and after 8 failures in a row the driver gives up. If that happens
+  while starting, the game's own DS wireless code takes over for the rest of
+  the session; if it happens while connected, the game is told that the
+  connection was lost.
+- **The DS radio gets 5 ms to restart** when the module is switched back. On
+  DWM-W024 modules it has no clock in DSi mode, and the game's wireless
+  library has wait loops without a timeout.
+
+`tests/test_sdio.c` runs the driver against a simulated controller and module
+that break these assumptions one at a time, including a controller that hangs
+at each command of the start sequence in turn.
+
+### Diagnosing a failure on a console
+
+The payload starts with a small status block at 0x027C0000. After a failed
+connection attempt, open nds-bootstrap's in-game menu, choose the RAM viewer,
+press SELECT until the top right corner says ARM7, press Y and go to
+`027C0000`. Values are little-endian.
+
+| Offset | Meaning |
+| --- | --- |
+| +00 | `KWPA`. Anything else: the payload was not loaded (DS mode?) |
+| +04 | Layout version, 1 |
+| +05 | Stage reached: 0 not used yet, 1 SDIO card, 2 boot loader, 3 firmware start, 4 handshake, 5 ready |
+| +06 | Result of the last start: 0 success, FF (-1) no SDIO card, FE (-2) no boot loader, FC (-4) firmware did not start, FB (-5) no handshake |
+| +07 | Number of starts |
+| +08 | Chip ID |
+| +0C | 1 if the firmware was running before the driver restarted it |
+| +10 | Failed SDIO commands (one or two are normal: the first ones probe the card) |
+| +14 | Of those, how many the controller never finished |
+| +18 | Last failed command: command word, IRQ_STAT0, IRQ_STAT1 (16 bits each) |
+| +20 | Its argument |
+
 ## Per-SDK structures
 
 The WM request table size and the `WMStatus` field offsets differ between
@@ -106,13 +164,15 @@ carries only the kart-wpa code and header fields.
 | --- | --- |
 | Crypto primitives | Known-answer tests (FIPS, RFC 2202, IEEE 802.11i, RFC 3394, RFC 6229), plus SHA-1 padding boundaries and PBKDF2 key lengths 63, 64 and 100 against Python's `hashlib` |
 | EAPOL supplicant | Simulated authenticator: 5 cipher/protocol combinations, forged/replayed frames, rekey |
+| Atheros driver, faulty hardware | Simulated SDIO controller and module (`tests/test_sdio.c`): missing "data end", controller stuck busy, hanging commands, no card, no firmware. Checks that the driver copes or gives up, and how long interrupts are masked |
 | AP virtualization | Simulated 128 KB DSi flash, including DWC-style read-modify-write/verify |
 | ARM7 payload | Builds with `-Werror` for the USA dump; `apcfg.c` also with `-Wstack-usage=256` (SPI thread stack) |
 | ARM7 structures | Every `WMStatus` offset, request and callback layout the payload uses, read from the game's own handlers |
 | Download play | Build-time check that the patched ROM sends the same program as the clean ROM; RAM header checked after boot in the emulator (DS and DSi mode). A two-console download has not been run |
 | End to end (emulator) | Modified melonDS, USA dump: Test Connection succeeds against an open AP, a WPA2-PSK AP (PMK stored, and passphrase only) and an open DS connection 1; a wrong passphrase fails with error 51300 and sends no data; Nintendo WFC Match (the game's online code) reaches DHCP/DNS/TCP through a WPA2-PSK AP; DS mode uses the original NTR wireless code for both |
 | BPS patch | `patch/check_bps.py`: reproduces the tested ROM; no literal 32-byte window of the patch occurs in the clean ROM |
-| Real hardware | Not tested yet |
+| Real hardware | Not confirmed yet. The first version froze ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4)); the reworked driver has not been run on a console |
+| End to end after the driver rework | The emulator tests above have to be repeated with the game; so far only the driver itself (start, WPA2-PSK connection, data) was run in the emulator, from a test program |
 
 The emulator boots the game directly in DSi mode with nds-bootstrap's memory
 layout rather than running nds-bootstrap itself, and its access point checks

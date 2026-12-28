@@ -42,6 +42,8 @@ enum
 int wifi_start(void);
 void wifi_stop(void);
 int wifi_state(void);
+// Handle whatever the module has sent; call every few ms while it is up.
+void wifi_poll(void);
 const u8 *wifi_mac(void);
 
 // Scanning. The BSS table persists for the whole session (so a later

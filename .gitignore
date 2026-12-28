@@ -22,6 +22,7 @@ tools/bin/
 tests/test_crypto
 tests/test_eapol
 tests/test_apcfg
+tests/test_sdio
 
 __pycache__/
 *.pyc

@@ -7,7 +7,7 @@ INC     := -I$(SRC) -I$(SRC)/crypto -Ihost
 
 CRYPTO  := $(SRC)/crypto/sha1_md5.c $(SRC)/crypto/aes_rc4.c
 
-TESTS   := test_crypto test_eapol test_apcfg
+TESTS   := test_crypto test_eapol test_apcfg test_sdio
 
 .PHONY: all run clean
 all: $(TESTS)
@@ -20,6 +20,9 @@ test_eapol: test_eapol.c $(SRC)/eapol.c $(CRYPTO)
 
 test_apcfg: test_apcfg.c $(SRC)/apcfg.c
 	$(CC) $(CFLAGS) $(INC) -DHOST_TEST -o $@ $^
+
+test_sdio: test_sdio.c $(SRC)/sdio.c $(SRC)/ath.c
+	$(CC) $(CFLAGS) -D_GNU_SOURCE $(INC) -DHOST_TEST -o $@ $^
 
 run: all
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
