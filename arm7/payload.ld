@@ -18,6 +18,7 @@ SECTIONS
 {
     .text : ALIGN(4)
     {
+        KEEP(*(.diag))      /* at PAYLOAD_ADDR, see ath_diag in ath.h */
         KEEP(*(.text.h_*))
         *(.text .text.* .glue_7 .glue_7t .vfp11_veneer .v4_bx)
         . = ALIGN(4);

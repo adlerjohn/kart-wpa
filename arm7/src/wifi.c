@@ -638,7 +638,7 @@ static bool wait_until(volatile bool *flag, bool want, u32 timeout_ms)
         ath_poll();
         if (*flag == want)
             break;
-        if (twl_ticks_ms() - start > timeout_ms)
+        if (ath_failed() || twl_ticks_ms() - start > timeout_ms)
             return false;
         twl_sleep_ms(2);
     }
@@ -663,9 +663,11 @@ int wifi_start(void)
 
     if (!wait_until((volatile bool *)&wmi_ready, true, 3000))
     {
+        ath_diag.result = -5;
         ath_shutdown();
         return -2;
     }
+    ath_diag.stage = ATH_STAGE_READY;
 
     wmi_cmd_u32(WMI_TARGET_ERROR_REPORT_BITMASK, 0x7F);
     wmi_cmd_u32(WMI_SET_HEARTBEAT_TIMEOUT_CMD, 0);
@@ -899,7 +901,7 @@ int wifi_connect(const wifi_bss *bss, const apcfg_entry *cfg, bool wep_shared)
     while (twl_ticks_ms() - start < 12000)
     {
         ath_poll();
-        if (disconnect_event)
+        if (disconnect_event || ath_failed())
             break;
         if (assoc_event)
         {
@@ -928,6 +930,18 @@ int wifi_connect(const wifi_bss *bss, const apcfg_entry *cfg, bool wep_shared)
     }
     state = WIFI_STATE_IDLE;
     return -1;
+}
+
+void wifi_poll(void)
+{
+    if (state == WIFI_STATE_OFF)
+        return;
+    ath_poll();
+    if (ath_failed() && state == WIFI_STATE_CONNECTED)
+    {
+        state = WIFI_STATE_IDLE;
+        wm_twl_on_link_lost(0);
+    }
 }
 
 void wifi_disconnect(void)

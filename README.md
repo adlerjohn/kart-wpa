@@ -7,7 +7,9 @@ patch for the Gen IV Pokémon games.
 
 > Status: the USA release passes end-to-end tests in a modified melonDS (open
 > and WPA2-PSK connections, wrong passphrase, Nintendo WFC Match, DS mode).
-> **Not yet tested on real hardware.**
+> **Not yet confirmed on real hardware.** The first version froze on
+> consoles ([issue 4](https://github.com/adlerjohn/kart-wpa/issues/4)); the
+> driver has since been reworked, but not yet tried on one.
 
 ## What it does
 
@@ -111,8 +113,11 @@ From the end-to-end tests in melonDS (emulated WPA2-PSK access point named
 
 **Other**
 
-- **Not yet tested on real hardware.** All testing so far is in a modified
-  melonDS; see [Verification](docs/DESIGN.md#verification-status).
+- **Not yet confirmed on real hardware.** The project's own testing so far is
+  in a modified melonDS and on simulated hardware; see
+  [Verification](docs/DESIGN.md#verification-status). If it fails on your
+  console, please report the
+  [driver status bytes](docs/DESIGN.md#diagnosing-a-failure-on-a-console).
 - Single-card download play to another console has been checked by
   comparing what would be sent with the clean ROM, not by a two-console run.
 - WPA/WPA2 **Personal** (PSK) only, as on the DSi itself. WPA2-AES is tested
